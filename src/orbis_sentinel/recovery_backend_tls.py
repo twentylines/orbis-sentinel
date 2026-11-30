@@ -568,7 +568,14 @@ def open_listener(marker, marker_sha, config):
             _current(value['caNotBeforeSec'],value['caNotAfterSec'])
             for item in (server,client):
                 _current(item['notBeforeSec'],item['notAfterSec'])
-            if set(os.listdir(directory.fd)) != LISTENER_FILES:
+            # Concurrent listdir calls on the pinned fd share a directory offset.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            listing = os.open('.', flags, dir_fd=directory.fd)
+            try:
+                names = set(os.listdir(listing))
+            finally:
+                os.close(listing)
+            if names != LISTENER_FILES:
                 fail()
             for pinned in (record,ca,leaf,key):
                 pinned.verify()

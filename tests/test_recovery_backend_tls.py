@@ -1,5 +1,6 @@
 """Private pairing and TLS use the fixed installed recovery listener."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import http.client
 import importlib.util
@@ -420,6 +421,26 @@ class Pairs(unittest.TestCase):
                 thread.join(3)
                 server.server_close()
             server.application.handle.assert_not_called()
+
+    def test_concurrent_listener_checks_have_independent_directory_offsets(self):
+        self.prepare()
+        marker_sha = digest(encoded(self.marker_body))
+        with backend.open_listener(self.marker_body, marker_sha, self.config_body) as peer:
+            original_listdir = os.listdir
+            together = threading.Barrier(2, timeout=3)
+            descriptors = []
+
+            def listdir(descriptor):
+                descriptors.append(descriptor)
+                together.wait()
+                return original_listdir(descriptor)
+
+            with mock.patch.object(backend.os, 'listdir', side_effect=listdir), ThreadPoolExecutor(2) as pool:
+                checks = [pool.submit(peer.verify) for _ in range(2)]
+                for check in checks:
+                    check.result(timeout=5)
+            self.assertEqual(len(descriptors), 2)
+            self.assertNotEqual(*descriptors)
 
 
 class PackageTests(unittest.TestCase):
