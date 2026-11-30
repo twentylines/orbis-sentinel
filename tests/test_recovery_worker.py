@@ -259,3 +259,9 @@ class DockerPipeTests(unittest.TestCase):
                        'import time; time.sleep(10)'):
             with self.subTest(source=source), self.assertRaisesRegex(worker.RecoveryWorkerError, '^The recovery credential worker is unavailable'):
                 self.run_child(source, timeout=0.3)
+
+    def test_exited_child_with_refused_group_signal_reports_bounded_failure(self):
+        with mock.patch.object(worker.os, 'killpg', side_effect=PermissionError) as kill_group:
+            with self.assertRaisesRegex(worker.RecoveryWorkerError, '^The recovery credential worker is unavailable'):
+                self.run_child('import sys; sys.stderr.write("x"*6000)')
+        kill_group.assert_called_once()

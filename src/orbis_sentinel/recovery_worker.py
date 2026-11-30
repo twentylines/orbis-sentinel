@@ -139,9 +139,14 @@ class _Docker:
         except Exception:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
+                # Signalling a group can race with the child exiting.
+                # Still require a terminal child before reporting an ordinary failure.
                 pass
-            process.wait(timeout=3)
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                _hold()
             _fail()
         finally:
             streams.close()
