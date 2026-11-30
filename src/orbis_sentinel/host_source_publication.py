@@ -1,6 +1,7 @@
 """Verify official Host source and retain evidence through the qualified Sentinel launcher."""
 
 import ast
+import base64
 import contextlib
 import fcntl
 import gzip
@@ -72,6 +73,10 @@ _REQUIRED = {_SETUP, _LAUNCHER, _UNIT, 'scripts/orbis-host-service.py', 'scripts
 _CORE_REQUIRED = {'schema', 'tag', 'commit', 'image', 'digest', 'installationProtocol', 'runtipiCompatibility'}
 _CORE_OPTIONAL = {'releaseChannel', 'updatePriority', 'criticalThrough', 'criticalFixes', 'platforms',
                   'dataCompatibility', 'accountIdentifierCompatibility', 'migrationFingerprint'}
+_CORE_ASSETS = {
+    '4.10.1': 'release-manifest.json',
+    '4.12.0': 'qualified-release-manifest.json',
+}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _KEY = object()
@@ -369,7 +374,7 @@ def _final_origin(locator, target):
     if locator.startswith(RELEASES):
         tag, _, asset = locator[len(RELEASES):].partition('/')
         _tag_order(tag)
-        if asset not in bundle | {'release-manifest.json', 'install-orbis.py'}:
+        if asset not in bundle | set(_CORE_ASSETS.values()) | {'install-orbis.py'}:
             fail()
     elif locator.startswith(SITE + 'installer/'):
         commit, _, asset = locator[len(SITE + 'installer/'):].partition('/')
@@ -466,6 +471,17 @@ def _manifest(body, mode, identity):
     value = _json(body)
     fields = {'schema', 'archive', 'archiveBytes', 'archiveSha256', 'files'} | (
         {'tag', 'commit', 'releaseManifestSha256'} if mode == 'release' else {'installerCommit'})
+    if mode == 'release' and type(value) is dict and 'gitSourceProof' in value:
+        # Core uses this extension to verify the Git tree. Sentinel independently
+        # binds all manifest and member bytes and does not execute or expand it.
+        proof = value['gitSourceProof']
+        if type(proof) is not str or not 0 < len(proof) <= _PROOF_LIMITS['manifest']:
+            fail()
+        try:
+            base64.b64decode(proof, validate=True)
+        except ValueError:
+            fail()
+        fields.add('gitSourceProof')
     _exact(value, fields)
     if sha(body) != identity['manifestSha256'] or value['archive'] != 'orbis-installer.tar.gz':
         fail()
@@ -543,6 +559,15 @@ def _tag_order(tag):
     return (*numbers[:3], {'beta': 0, 'rc': 1, None: 2}[stage], numbers[3])
 
 
+def _core_asset(compatibility):
+    if type(compatibility) is not str:
+        fail()
+    asset = _CORE_ASSETS.get(compatibility.removeprefix('v'))
+    if asset is None:
+        fail()
+    return asset
+
+
 def _core(value):
     if type(value) is not dict or not _CORE_REQUIRED <= set(value) <= _CORE_REQUIRED | _CORE_OPTIONAL:
         fail()
@@ -550,9 +575,9 @@ def _core(value):
     channel = 'stable' if order[3] == 2 else 'nightly'
     if (value['schema'] != 'orbis.release.v1' or value['image'] != 'ghcr.io/twentylines/orbis'
             or value['installationProtocol'] != 'orbis.installation-state.v1'
-            or value['runtipiCompatibility'] not in ('4.10.1', 'v4.10.1')
             or not _matches(value['commit'], _COMMIT) or not _matches(value['digest'], _IMAGE_DIGEST)):
         fail()
+    _core_asset(value['runtipiCompatibility'])
     if (value.get('releaseChannel', channel) != channel or value.get('updatePriority', 'normal') not in ('normal', 'critical')
             or value.get('platforms', ['linux/amd64', 'linux/arm64']) != ['linux/amd64', 'linux/arm64']
             or value.get('dataCompatibility', 'orbis.data.v1') != 'orbis.data.v1'
@@ -685,7 +710,7 @@ def _locators(plan):
     else:
         base = SITE + 'installer/' + identity['commit'] + '/'
         launcher = RAW + identity['commit'] + '/scripts/install-orbis.py'
-    return {'core': release + 'release-manifest.json', 'launcher': launcher,
+    return {'core': release + _core_asset(plan['core']['runtipiCompatibility']), 'launcher': launcher,
             'manifest': base + 'orbis-installer-manifest.json', 'archive': base + 'orbis-installer.tar.gz'}
 
 

@@ -986,6 +986,53 @@ class FormatTests(unittest.TestCase):
                 publication._manifest(body, 'release', {'tag': core['tag'], 'commit': CORE_COMMIT,
                                                         'manifestSha256': publication.sha(body)})
 
+    def test_supported_core_formats_bind_to_the_published_asset_in_both_modes(self):
+        for base, name in (('4.10.1', 'release-manifest.json'), ('4.12.0', 'qualified-release-manifest.json')):
+            for compatibility in (base, 'v' + base):
+                core = {**release_manifest(), 'runtipiCompatibility': compatibility}
+                publication._core(core)
+                for mode in ('release', 'modular'):
+                    with self.subTest(compatibility=compatibility, mode=mode):
+                        plan = {'core': core, 'mode': mode, 'installer': {'commit': INSTALLER_COMMIT}}
+                        locator = publication._locators(plan)['core']
+                        self.assertEqual(locator, publication.RELEASES + core['tag'] + '/' + name)
+                        self.assertEqual(publication._final_origin(locator, locator), 'https://github.com')
+        for compatibility in ('4.12.1', 'vv4.12.0', '4.12', None):
+            with self.subTest(compatibility=compatibility), self.assertRaises(publication.SourcePublicationError):
+                publication._core({**release_manifest(), 'runtipiCompatibility': compatibility})
+
+    def test_release_git_proof_extension_keeps_exact_manifest_and_member_binding(self):
+        core = {**release_manifest(), 'runtipiCompatibility': '4.12.0'}
+        template = bundle_files()
+        archive = tar(sorted(template.items()))
+        core_body = publication.encoded(core)
+        identity = {'tag': core['tag'], 'commit': core['commit']}
+        manifest = {**identity, 'schema': 'orbis.installer-bundle.v5',
+                    'archive': 'orbis-installer.tar.gz', 'archiveBytes': len(archive),
+                    'archiveSha256': publication.sha(archive),
+                    'releaseManifestSha256': publication.sha(core_body),
+                    'files': {name: record(body, 'size') for name, body in template.items()}}
+        for extension in ({}, {'gitSourceProof': 'Y29tbWl0'}):
+            with self.subTest(extension=extension):
+                body = publication.encoded({**manifest, **extension})
+                selected = {**identity, 'manifestSha256': publication.sha(body)}
+                marker = b'EXPECTED_RELEASE = None'
+                launcher = template['scripts/install-orbis.py'].replace(
+                    marker, ('EXPECTED_RELEASE = ' + repr(selected)).encode())
+                plan = {'core': core, 'mode': 'release', 'installer': selected}
+                proofs = {'core': core_body, 'manifest': body, 'archive': archive, 'launcher': launcher}
+                observed, files = publication._check_proofs(plan, proofs)
+                self.assertEqual(observed, {**manifest, **extension})
+                self.assertEqual(files, template)
+                with self.assertRaises(publication.SourcePublicationError):
+                    publication._check_proofs(plan, {**proofs, 'archive': archive + b'x'})
+                with self.assertRaises(publication.SourcePublicationError):
+                    publication._check_proofs(plan, {**proofs, 'manifest': body + b' '})
+        for proof in (None, '', 'not+base64!', ['YQ==']):
+            body = publication.encoded({**manifest, 'gitSourceProof': proof})
+            with self.subTest(proof=proof), self.assertRaises(publication.SourcePublicationError):
+                publication._manifest(body, 'release', {**identity, 'manifestSha256': publication.sha(body)})
+
     def test_bundle_manifest_count_limits_are_versioned_and_mode_specific(self):
         required = bundle_files()
         self.assertEqual(publication.MAX_FILES, 128)
