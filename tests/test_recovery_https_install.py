@@ -795,6 +795,31 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(set((self.state / 'operations').iterdir()), {draft, folder})
         self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
 
+    def test_local_ca_export_uses_approved_transport_after_runtime_upgrade(self):
+        operation = self.writer.activate_local(*self.local_inputs())['operationId']
+        original = self.writer.export_ca(operation)
+        retained = self.package
+        current = {**retained, 'binding': {**retained['binding'], 'version': '1.0.1', 'sourceCommit': '9' * 40}}
+
+        @contextmanager
+        def selection(*, recovery_binding=None):
+            if recovery_binding == retained['binding']:
+                yield retained, self.check_package
+            elif recovery_binding is None:
+                yield current, self.check_package
+            else:
+                raise ValueError('No verified runtime for the selected binding')
+
+        with mock.patch.object(self.writer, '_package', side_effect=selection) as verified:
+            self.assertEqual(self.writer.export_ca(operation), original)
+        verified.assert_called_once_with(recovery_binding=retained['binding'])
+        folder = self.state / 'operations' / operation
+        approval = decode((folder / 'approval.json').read_bytes())
+        self.write(folder / 'approval.json', encoded({**approval, 'reviewSha256': OTHER}))
+        with mock.patch.object(self.writer, '_package', side_effect=selection), self.assertRaises(ValueError):
+            self.writer.export_ca(operation)
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+
     def test_default_local_activation_refuses_changed_installer_custody_or_review(self):
         selection, copy_sha = self.local_inputs()
         review = self.writer.prepare_local(selection, copy_sha)

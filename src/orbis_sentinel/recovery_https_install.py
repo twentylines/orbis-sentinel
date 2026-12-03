@@ -3164,8 +3164,13 @@ class EdgeInstall:
             request = _check_request(_canonical(body), operation)
             retained = request['schema'] in RENEWABLE_INGRESS and (request['previous'] is not None or not check_local_custody)
             adopted = _adopted_runtime(root,pins) if retained else None
-            package,package_check = resources.enter_context(
-                self._package(recovery_binding=adopted.public_package) if adopted is not None else self._package())
+            recovery_binding = adopted.public_package if adopted is not None else None
+            if not check_local_custody and recovery_binding is None:
+                # A read-only trust export can use the approval's exact retained package after a collector upgrade.
+                recovery_binding = _canonical(_read_fixed(pins, directory.path / 'review.json', 0o600))['package']
+                if type(recovery_binding) is not dict:
+                    fail()
+            package,package_check = resources.enter_context(self._package(recovery_binding=recovery_binding))
             installation = _InstallationDirectory(Path(request['root']))
             try:
                 bound = {key: request[key] for key in ('root', 'context', 'daemon')}
