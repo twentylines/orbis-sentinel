@@ -26,7 +26,28 @@ MAX_ENTRIES = 8192
 MAX_EXPANDED_BYTES = MAX_TOTAL_BYTES + MAX_ENTRIES * 512 + MAX_MANIFEST_BYTES + 10240
 ENTRYPOINTS = ("orbis-sentinel", "orbis-sentinel-capture", "orbis-sentinel-verify")
 RECOVERY_HTTPS_COMMAND = "--recovery-https-edge"
+RECOVERY_HTTPS_COMMANDS = {RECOVERY_HTTPS_COMMAND, "--prepare-local-recovery-https"}
 RECOVERY_BACKEND_COMMAND = "--prepare-recovery-listener-backend"
+RECOVERY_TAILSCALE_COMMANDS = {
+    "--prepare-tailscale-recovery-https",
+    "--verify-recovery-tailscale", "--relay-recovery-tailscale", "--apply-recovery-tailscale-relay",
+    "--enable-recovery-tailscale-boot", "--revalidate-recovery-tailscale-boot",
+}
+RECOVERY_TAILSCALE_ENTRY = "src/orbis_sentinel/recovery_tailscale.py"
+RECOVERY_TAILSCALE_MEMBERS = {
+    RECOVERY_TAILSCALE_ENTRY,
+    "src/orbis_sentinel/recovery_tailscale_install.py",
+    "src/orbis_sentinel/recovery_tailscale_boot.py",
+    "src/orbis_sentinel/recovery_tailscale_units.py",
+    "packaging/systemd/orbis-sentinel-recovery-tailscale.socket",
+    "packaging/systemd/orbis-sentinel-recovery-tailscale@.service",
+    "packaging/systemd/orbis-sentinel-recovery-tailscale-boot.service",
+}
+RECOVERY_RENEWAL_COMMAND = "--renew-tailscale-recovery-https"
+RECOVERY_RENEWAL_MEMBERS = {
+    "packaging/systemd/orbis-sentinel-recovery-renewal.service",
+    "packaging/systemd/orbis-sentinel-recovery-renewal.timer",
+}
 RECOVERY_BACKEND_ENTRY = "src/orbis_sentinel/recovery_backend_tls.py"
 RECOVERY_BACKEND_MEMBERS = {
     RECOVERY_BACKEND_ENTRY,
@@ -171,7 +192,7 @@ def _allowed_file(name: str):
     roots = {
         "src/orbis_sentinel/": {".py"},
         "web/": {".html", ".css", ".js", ".json", ".svg", ".png", ".jpg", ".webp", ".woff2", ".ico"},
-        "packaging/systemd/": {".service", ".socket", ".conf"},
+        "packaging/systemd/": {".service", ".socket", ".timer", ".conf"},
         "packaging/sysusers.d/": {".conf"},
     }
     return any(name.startswith(root) and value.suffix in suffixes for root, suffixes in roots.items())
@@ -242,7 +263,8 @@ def _scan(snapshot, sink=None):
                 if name == "src/orbis_sentinel/runtime.py":
                     if len(data) > 262144:
                         raise StageError("Runtime declaration exceeds its size bound")
-                    known = {RECOVERY_HTTPS_COMMAND,RECOVERY_BACKEND_COMMAND}
+                    known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND}
+                             | RECOVERY_TAILSCALE_COMMANDS)
                     runtime_commands = frozenset(node.value for node in ast.walk(ast.parse(data))
                                                  if isinstance(node,ast.Constant) and isinstance(node.value,str)
                                                  and node.value in known)
@@ -288,11 +310,17 @@ def _manifest(files, value, initializer, version, *, runtime_https=False):
     }
     commands = runtime_https if isinstance(runtime_https,frozenset) else (
         {RECOVERY_HTTPS_COMMAND} if runtime_https else set())
-    if (RECOVERY_HTTPS_COMMAND in commands or edge.intersection(declared)) and not edge.issubset(declared):
+    if (RECOVERY_HTTPS_COMMANDS.intersection(commands) or edge.intersection(declared)) and not edge.issubset(declared):
         raise StageError("Release has an incomplete recovery HTTPS contract")
     if ((RECOVERY_BACKEND_COMMAND in commands or RECOVERY_BACKEND_ENTRY in declared)
             and not (edge | RECOVERY_BACKEND_MEMBERS).issubset(declared)):
         raise StageError("Release has an incomplete private recovery contract")
+    if ((RECOVERY_TAILSCALE_COMMANDS.intersection(commands) or RECOVERY_TAILSCALE_MEMBERS.intersection(declared))
+            and not (edge | RECOVERY_TAILSCALE_MEMBERS).issubset(declared)):
+        raise StageError("Release has an incomplete Tailscale recovery contract")
+    if ((RECOVERY_RENEWAL_COMMAND in commands or RECOVERY_RENEWAL_MEMBERS.intersection(declared))
+            and not (edge | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_RENEWAL_MEMBERS).issubset(declared)):
+        raise StageError("Release has an incomplete Tailscale recovery renewal contract")
     versions = [node.value.value for node in ast.parse(initializer).body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)]
     if versions != [version]:
         raise StageError("Payload version does not match the manifest")

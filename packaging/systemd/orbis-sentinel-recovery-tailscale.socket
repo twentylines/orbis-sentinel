@@ -1,0 +1,15 @@
+[Unit]
+Description=Orbis Sentinel Tailscale recovery relay listener
+
+[Socket]
+# The approved relay unit plan fills this otherwise empty listener.
+ListenStream=
+Accept=yes
+FileDescriptorName=recovery-tailscale-connection
+Backlog=16
+MaxConnections=8
+NoDelay=yes
+FreeBind=no
+ReusePort=no
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32

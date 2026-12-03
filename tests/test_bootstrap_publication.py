@@ -8,7 +8,7 @@ from unittest import mock
 
 from orbis_sentinel import bootstrap_control, bootstrap_host_transition, bootstrap_publication as publication
 from orbis_sentinel import bootstrap_source as source, credential_floor as floor, credential_storage as storage
-from orbis_sentinel import recovery_listener_install as listener, recovery_sessions
+from orbis_sentinel import recovery_https_edge, recovery_listener_install as listener, recovery_sessions
 from orbis_sentinel.recovery_backend_tls import ListenerPeer, MODE
 from orbis_sentinel.recovery_bootstrap import RecoveryBootstrap
 from orbis_sentinel.recovery_incarnations import RecoveryIncarnations
@@ -18,17 +18,24 @@ import test_recovery_bootstrap
 
 
 class PairedPublicationTests(unittest.TestCase):
+    key_digest = '6' * 64
+
     def setUp(self):
         for module, name in ((socket, 'socket'), (socket, 'socketpair'), (subprocess, 'Popen')):
             blocked = mock.patch.object(module, name, side_effect=AssertionError(f'{name} is outside the fixture scope'))
             guard = blocked.start()
             self.addCleanup(blocked.stop)
             self.addCleanup(guard.assert_not_called)
+        self.prepare_fixture()
+
+    def prepare_fixture(self, *, origin=None, binding_factory=None):
         class HeldFiles(test_recovery_bootstrap.BootstrapFixture):
             def open(self):
                 pass
 
         self.fixture = f = HeldFiles()
+        if origin is not None:
+            f.fixture_origin = origin
         f.setUp()
         self.addCleanup(f.doCleanups)
         for module, key, value in ((floor, 'RECOVERY_ROOT', f.root), (source, 'HOST_STATE', f.base)):
@@ -36,7 +43,7 @@ class PairedPublicationTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         config = {'origin': f.origin}
-        self.binding = listener.SetupBinding(config, source.encoded({
+        self.binding = binding_factory(f) if binding_factory is not None else listener.SetupBinding(config, source.encoded({
             'schema': listener.BUILTIN_MARKER, 'operationId': 'e' * 64, 'installationId': f.installation,
             'origin': f.origin, 'configSha256': source.digest(source.encoded(config)),
             'transport': {'mode': MODE, 'pairId': 'f' * 64}}), lambda: None,
@@ -132,7 +139,7 @@ class PairedPublicationTests(unittest.TestCase):
                    'totpEnabled': False, 'requireTotpAfterPasskey': False, 'credentials': {f.credential: 3}}
         key = {'revision': '3' * 64, 'deliverySha256': '4' * 64, 'epoch': '5' * 64, 'created': f.now - 1_000_000}
         key['expires'] = key['created'] + 600000
-        key_digest = '6' * 64
+        key_digest = self.key_digest
         key['ack'] = source.digest(source.encoded([f.op, f.plan_sha, key['epoch'], key['revision'], key_digest]))
         record = {'schema': 'orbis.sentinel-bootstrap-operation.v1', 'operationId': f.op, 'planSha256': f.plan_sha,
             'installationId': f.installation, 'origin': origin, 'sourceSha256': source_sha, 'phase': 'activation-committed',
@@ -397,6 +404,29 @@ class PairedPublicationTests(unittest.TestCase):
         self.assert_closed()
         self.root('publish')
         self.assertEqual(self.proof_file.read_bytes(), proof)
+
+    def test_local_edge_needs_its_exact_current_published_owner_and_proof(self):
+        f = self.fixture
+        backend = self.binding.backend
+        binding = '.'.join((self.binding.installation, self.binding.sha256, backend.pair_sha256))
+        with self.assertRaises(recovery_sessions.RecoverySessionError):
+            f.store.check_local_edge_publication(f.origin, binding, backend)
+        with mock.patch.object(recovery_https_edge, 'LOCAL_ORIGIN', f.origin):
+            check = f.store.check_local_edge_publication
+            with self.assertRaises(recovery_sessions.RecoverySessionError):
+                check(f.origin, binding, backend)
+            self.retire(self.root('ready'))
+            self.root('publish')
+            check(f.origin, binding, backend)
+            with self.assertRaises(recovery_sessions.RecoverySessionError):
+                check(f.origin, binding, ListenerPeer(None, '3' * 64, lambda: None, pair_sha256=backend.pair_sha256))
+            with self.assertRaises(recovery_sessions.RecoverySessionError):
+                check(f.origin, binding[:-1] + '9', backend)
+            self.reopen()
+            self.fixture.store.check_local_edge_publication(f.origin, binding, backend)
+            self.proof_file.unlink()
+            with self.assertRaises(recovery_sessions.RecoverySessionError):
+                self.fixture.store.check_local_edge_publication(f.origin, binding, backend)
 
     def test_published_replay_uses_initial_child_after_current_config_moves(self):
         self.retire(self.root('ready'))

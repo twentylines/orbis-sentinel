@@ -1,5 +1,5 @@
 """Filesystem custody and mocked HTTPS for the retained launcher path."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import copy
 import fcntl
 import gzip
@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from orbis_sentinel import credential_floor as floor
 from orbis_sentinel import credential_storage as storage
 from orbis_sentinel import host_source_publication as publication
+from orbis_sentinel import recovery_https_install as https
 from orbis_sentinel import recovery_sessions as sessions
 from orbis_sentinel import runtime
 
@@ -148,6 +149,110 @@ class PublicationTests(unittest.TestCase):
         if self.hook is not None:
             self.hook(locator)
         return Response(self.bodies[locator], self.targets.get(locator, locator))
+
+    def test_approved_relay_loads_exact_retained_runtime_while_collector_is_replaced(self):
+        evidence_doc = publication._json(self.activation)
+        installation = evidence_doc['candidate']
+        manifest = self.package / 'release.json'
+        prior_manifest = publication._json(manifest.read_bytes())
+        for name, body in {'recovery_tailscale.py': b'RETAINED_RELAY = True\n',
+                           'recovery_https_install.py': b'RENEWAL_RUNTIME = None\n'}.items():
+            member = 'src/orbis_sentinel/' + name
+            details = record(write(self.package / member, body, 0o644))
+            installation['files'][member] = prior_manifest['files'][member] = details
+        installation['files']['release.json'] = record(write(manifest, prior_manifest, 0o644))
+        write(self.state / 'installed.json', installation)
+        write(self.state / 'activation.json', evidence_doc)
+        write(self.state / f'admission-{ACTIVATION}.json', {**evidence_doc, 'phase': 'prepared'})
+        edge_root = self.directory(self.state / 'recovery-https')
+        binding = {'version': installation['version'], 'packageSha256': installation['sha256'],
+                   'sourceCommit': installation['sourceCommit'], 'profileSha256': '7' * 64}
+        self.start(mock.patch.object(https, 'STATE', edge_root))
+        with closing(publication._Pins()) as pins:
+            evidence = publication._producer(pins)
+        with https.PrivateDirectory(edge_root) as directory:
+            https._retain_runtime(directory, {'producer': evidence, 'binding': binding})
+            https._retain_runtime(directory, {'producer': evidence, 'binding': binding})
+
+        operations = self.directory(self.directory(edge_root / 'operations') / OPERATION)
+        generations = self.directory(self.directory(edge_root / 'generations') / OPERATION)
+        (edge_root / 'active').symlink_to('generations/' + OPERATION)
+        request = {
+            'schema': https.TAILSCALE_REQUEST, 'operationId': OPERATION, 'installationId': '8' * 64,
+            'root': str(self.installation_root), 'context': self.context, 'daemon': 'test-daemon',
+            'profile': {'schema': https.PROFILE, 'origin': 'https://recovery.example.ts.net:9443',
+                        'bind': '127.0.0.2',
+                        'allow': '127.0.0.0/8', 'upstreamPort': 9444},
+            'mode': 'import', 'previous': None, 'dashboardHosts': ['dashboard.example.test'],
+            'dashboardHttpsPorts': [443], 'nativeCertificate': True,
+            'tailscale': {'tailnet': 'example.test', 'nodeId': 'nFixture', 'tag': 'tag:recovery', 'relayPort': 9445},
+        }
+        raw = write(operations / 'request.json', request)
+        review = write(operations / 'review.json', {'schema': https.REVIEW, 'operationId': OPERATION,
+                       'installationId': request['installationId'], 'requestSha256': publication.sha(raw),
+                       'package': binding})
+        approved = write(operations / 'approval.json', {'schema': https.APPROVAL, 'operationId': OPERATION,
+                         'installationId': request['installationId'], 'reviewSha256': publication.sha(review),
+                         'approvalId': '9' * 64})
+        intent = https._binding(request, (review, approved))
+        write(operations / 'intent.json', intent)
+        facts = {'certificateSha256': 'b' * 64, 'chainSha256': 'c' * 64, 'publicKeySha256': 'd' * 64,
+                 'leafExpiresAtSec': 2000000000, 'trustSha256': None}
+        write(generations / 'facts.json', facts)
+        receipt = write(operations / 'complete.json', https._result(intent, request, facts))
+
+        with open(self.state / 'activation.lock', 'rb') as transaction:
+            fcntl.flock(transaction, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = self.root / 'current'
+            current.unlink()
+            current.symlink_to('releases/0.8.6')
+            write(self.state / 'activation.json', {'phase': 'activating'})
+            write(self.state / 'installed.json', {**installation, 'version': '0.8.6'})
+            with mock.patch('orbis_sentinel.collector_execution._root'):
+                with self.assertRaises(BlockingIOError), runtime._held_recovery_writer('recovery_tailscale'):
+                    pass
+                with runtime._held_recovery_writer('recovery_tailscale', retained_transport=True) as (module, verify):
+                    self.assertTrue(module.RETAINED_RELAY)
+                    verify()
+                self.running.assert_called_with(self.package)
+                write(operations / 'complete.json', {**publication._json(receipt), 'profileSha256': '0' * 64})
+                with self.assertRaises(ValueError), runtime._held_recovery_writer('recovery_tailscale', retained_transport=True):
+                    pass
+                write(operations / 'complete.json', receipt)
+                # A renewal with its own pending selection still opens the approved predecessor package.
+                previous = {'generation': OPERATION, 'receiptSha256': publication.sha(receipt)}
+                certificate = '9' * 64
+                write(edge_root / https.ATTACHMENT, {'schema': https.SELECTED_ATTACH_SCHEMA})
+                journal = self.directory(edge_root / 'automatic-renewal')
+                fence = edge_root / 'writer-fence.json'
+                for schema, attempt in ((https.AUTOMATIC_RENEWAL, {}), (https.DAILY_AUTOMATIC_RENEWAL, {'attemptDay': 20501})):
+                    with self.subTest(schema=schema):
+                        successor = https._automatic_operation(previous, certificate, attempt.get('attemptDay'))
+                        candidate = {'schema': schema, 'operationId': successor, 'certificateSha256': certificate,
+                                     'requestSha256': 'a' * 64, 'previous': previous, **attempt}
+                        write(journal / 'candidate.json', candidate)
+                        write(fence, {'operationId': successor})
+                        (edge_root / 'active').unlink()
+                        (edge_root / 'active').symlink_to('generations/' + successor)
+                        with runtime._held_recovery_writer('recovery_https_install', retained_transport=True) as (module, verify):
+                            self.assertEqual(module.RENEWAL_RUNTIME, evidence)
+                            verify()
+                        write(journal / 'candidate.json', {**candidate, 'certificateSha256': '8' * 64})
+                        with self.assertRaises(ValueError), runtime._held_recovery_writer(
+                                'recovery_https_install', retained_transport=True):
+                            pass
+                        write(journal / 'candidate.json', candidate)
+                write(fence, {'operationId': '0' * 64})
+                with self.assertRaises(ValueError), runtime._held_recovery_writer(
+                        'recovery_https_install', retained_transport=True):
+                    pass
+                fence.unlink()
+                (edge_root / 'active').unlink()
+                (edge_root / 'active').symlink_to('generations/' + OPERATION)
+                retained = self.state / f'result-{ACTIVATION}.json'
+                write(retained, {'phase': 'activating'})
+                with self.assertRaises(ValueError), runtime._held_recovery_writer('recovery_tailscale', retained_transport=True):
+                    pass
 
     def prepare(self, mode='release', schema=3, *, operation=OPERATION, core=None):
         core = release_manifest() if core is None else core

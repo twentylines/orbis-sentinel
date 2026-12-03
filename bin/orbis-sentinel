@@ -5,9 +5,11 @@ from pathlib import Path
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+launcher = Path(__file__).resolve()
+sys.path.insert(0, str(launcher.parent.parent / "src"))
 
 from orbis_sentinel.runtime import main
 
 if __name__ == "__main__":
+    sys.argv[0] = str(launcher)
     raise SystemExit(main())

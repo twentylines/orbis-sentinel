@@ -1,0 +1,38 @@
+[Unit]
+Description=Revalidate approved Orbis Sentinel Tailscale recovery at boot
+Wants=network-online.target
+After=network-online.target orbis-sentinel.service orbis-sentinel-recovery-https.socket
+StartLimitIntervalSec=600s
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/false
+TimeoutStartSec=180s
+TimeoutStopSec=10s
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_PTRACE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=default
+ProcSubset=all
+InaccessiblePaths=-/run/docker.sock -/run/orbis -/var/lib/orbis
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SocketBindDeny=any
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=96M
+TasksMax=8

@@ -110,6 +110,39 @@ class StageTests(unittest.TestCase):
             self.prepare(checksum="0" * 64)
         self.assertEqual(list(self.releases.iterdir()), [])
 
+    def test_tailscale_commands_require_the_complete_packaged_route(self):
+        release = fixtures.release
+        runtime = self.source / 'src/orbis_sentinel/runtime.py'
+        for name in release.RECOVERY_HTTPS_MEMBERS:
+            (self.source / name).write_text('# fixture member\n')
+        for command in sorted(release.RECOVERY_TAILSCALE_COMMANDS):
+            runtime.write_text(f"OPTION = '{command}'\n")
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'Tailscale recovery contract'):
+                release.build_release(self.source, self.root / 'missing-verifier')
+        for name in release.RECOVERY_TAILSCALE_MEMBERS:
+            (self.source / name).write_text('# fixture relay member\n')
+        self.package = release.build_release(self.source, self.root / 'complete')
+        self.artifact = Path(self.package['artifact'])
+
+        def omit(entries, name):
+            for member, data in entries:
+                if member.name == name:
+                    continue
+                if member.name == 'release.json':
+                    manifest = json.loads(data)
+                    del manifest['files'][name]
+                    data = json.dumps(manifest).encode()
+                yield member, data
+
+        for name in sorted(release.RECOVERY_TAILSCALE_MEMBERS):
+            with self.subTest(member=name):
+                artifact, checksum = self.changed_archive(lambda entries: omit(entries, name))
+                with self.assertRaisesRegex(ValueError, 'Tailscale recovery contract'):
+                    self.prepare(artifact, checksum)
+        verified = self.prepare()
+        for name in release.RECOVERY_TAILSCALE_MEMBERS:
+            self.assertTrue((Path(verified['directory']) / name).is_file())
+
     def test_rejects_mismatched_component_version(self):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.prepare(version="0.1.0-dev.11")

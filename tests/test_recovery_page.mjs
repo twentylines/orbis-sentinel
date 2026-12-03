@@ -21,7 +21,13 @@ test('update view uses reported phases and byte progress without inventing a pha
   assert.equal(unknown.percent, null);
   assert.match(unknown.detail, /1 KB received/);
   const verifying = progressView(progressEnvelope(updateJob({ phase: 'verifying', download: { ...download, phase: 'extracting' } })));
-  assert.equal(verifying.phase, 'Verifying');
+  assert.equal(verifying.phase, 'Verifying Orbis');
+  for (const [phase, label] of [['preparing', 'Preparing update'], ['updating-sentinel', 'Updating Sentinel'],
+    ['updating-host', 'Updating Orbis Host'], ['starting', 'Starting Orbis']]) {
+    const state = progressView(progressEnvelope(updateJob({ phase })));
+    assert.equal(state.phase, label);
+    assert.equal(state.percent, null);
+  }
   assert.equal(verifying.percent, null);
   const extracting = progressView(progressEnvelope(updateJob({ phase: 'installing', download: { phase: 'extracting', currentBytes: 2048, totalBytes: 2048, layersComplete: 0, layersTotal: 1 } })));
   assert.equal(extracting.phase, 'Extracting');
@@ -41,7 +47,7 @@ test('idle, terminal, cached and unavailable observations remain distinct', () =
     assert.equal(value.ongoing, false);
     assert.equal(value.percent, null);
   }
-  const cached = progressView(progressEnvelope(updateJob({ phase: 'installing', download: { phase: 'complete', currentBytes: 0, totalBytes: 0, alreadyCached: true } })));
+  const cached = progressView(progressEnvelope(updateJob({ phase: 'downloading', download: { phase: 'complete', currentBytes: 0, totalBytes: 0, alreadyCached: true } })));
   assert.equal(cached.percent, null);
   assert.match(cached.detail, /already cached/);
   const missing = progressView({ schema: 'orbis-sentinel.progress.v1', available: false });
@@ -280,7 +286,7 @@ test('cached-page return retries fresh progress after an old in-flight observati
   await ui.releaseProgress(progressEnvelope());
   assert.equal(ui.element('update-phase').textContent, 'Checking…');
   await ui.tick(1000);
-  assert.equal(ui.element('update-phase').textContent, 'Verifying');
+  assert.equal(ui.element('update-phase').textContent, 'Verifying Orbis');
   assert.equal(ui.calls.filter(({ route }) => route === 'progress').length, 2);
   await ui.release();
 });

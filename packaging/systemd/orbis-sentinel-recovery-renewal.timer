@@ -1,0 +1,12 @@
+[Unit]
+Description=Check the Orbis Sentinel Tailscale recovery certificate daily
+
+[Timer]
+OnBootSec=20min
+OnCalendar=daily
+RandomizedDelaySec=45min
+Persistent=yes
+Unit=orbis-sentinel-recovery-renewal.service
+
+[Install]
+WantedBy=timers.target

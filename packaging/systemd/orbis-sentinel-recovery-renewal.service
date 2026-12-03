@@ -1,0 +1,32 @@
+[Unit]
+Description=Renew the dedicated Orbis Sentinel Tailscale recovery certificate
+After=network-online.target orbis-sentinel-recovery-https.socket
+ConditionPathExists=/var/lib/orbis-sentinel/recovery-https/backend-attachment.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/false
+TimeoutStartSec=180s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/orbis-sentinel/recovery-https
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SocketBindDeny=any
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=96M
+TasksMax=8

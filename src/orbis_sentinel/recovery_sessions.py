@@ -361,6 +361,22 @@ class RecoverySessions:
         except (OSError, ValueError):
             _fail()
 
+    def check_local_edge_publication(self, origin, binding, backend):
+        """Recheck the published credential owner for this private TLS request."""
+        from .recovery_https_edge import loopback_ingress
+
+        def check():
+            setup = self._setup
+            pair = backend.pair_sha256 if backend is not None else None
+            if (loopback_ingress(origin) is None or setup is None or setup.origin != origin or backend is None
+                    or setup.backend is not backend or type(pair) is not str or not _HEX.fullmatch(pair)
+                    or binding != '.'.join((setup.installation, setup.sha256, pair))):
+                _fail()
+            if self._identity('recovery-key')['origin'] != origin:
+                _fail()
+
+        self._transaction(check)
+
     def _write_identity(self, profile):
         self._bootstrap_idle()
         encoded = json.dumps(profile, sort_keys=True, separators=(',', ':'))

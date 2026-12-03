@@ -26,8 +26,29 @@ RECOVERY_HTTPS_MEMBERS = {
     "packaging/systemd/orbis-sentinel-recovery-https.socket",
     "packaging/systemd/orbis-sentinel-recovery-https.service",
 }
+RECOVERY_HTTPS_COMMANDS = {"--recovery-https-edge", "--prepare-local-recovery-https"}
 
 RECOVERY_BACKEND_COMMAND = "--prepare-recovery-listener-backend"
+RECOVERY_TAILSCALE_COMMANDS = {
+    "--prepare-tailscale-recovery-https",
+    "--verify-recovery-tailscale", "--relay-recovery-tailscale", "--apply-recovery-tailscale-relay",
+    "--enable-recovery-tailscale-boot", "--revalidate-recovery-tailscale-boot",
+}
+RECOVERY_TAILSCALE_ENTRY = "src/orbis_sentinel/recovery_tailscale.py"
+RECOVERY_TAILSCALE_MEMBERS = {
+    RECOVERY_TAILSCALE_ENTRY,
+    "src/orbis_sentinel/recovery_tailscale_install.py",
+    "src/orbis_sentinel/recovery_tailscale_boot.py",
+    "src/orbis_sentinel/recovery_tailscale_units.py",
+    "packaging/systemd/orbis-sentinel-recovery-tailscale.socket",
+    "packaging/systemd/orbis-sentinel-recovery-tailscale@.service",
+    "packaging/systemd/orbis-sentinel-recovery-tailscale-boot.service",
+}
+RECOVERY_RENEWAL_COMMAND = "--renew-tailscale-recovery-https"
+RECOVERY_RENEWAL_MEMBERS = {
+    "packaging/systemd/orbis-sentinel-recovery-renewal.service",
+    "packaging/systemd/orbis-sentinel-recovery-renewal.timer",
+}
 UPGRADE_OBSERVER_COMMAND = '--upgrade-observer-socket'
 UPGRADE_OBSERVER_MEMBERS = {
     'src/orbis_sentinel/observer.py',
@@ -49,7 +70,8 @@ RECOVERY_BACKEND_MEMBERS = RECOVERY_HTTPS_MEMBERS | {
 }
 
 def advertises_recovery_https(tree: ast.AST) -> bool:
-    return any(isinstance(node, ast.Constant) and node.value == "--recovery-https-edge" for node in ast.walk(tree))
+    return any(isinstance(node, ast.Constant) and isinstance(node.value, str)
+               and node.value in RECOVERY_HTTPS_COMMANDS for node in ast.walk(tree))
 
 
 def release_files(source: Path) -> list[Path]:
@@ -61,7 +83,7 @@ def release_files(source: Path) -> list[Path]:
     selections = (
         ("src/orbis_sentinel", {".py"}),
         ("web", {".html", ".css", ".js", ".json", ".svg", ".png", ".jpg", ".webp", ".woff2", ".ico"}),
-        ("packaging/systemd", {".service", ".socket", ".conf"}),
+        ("packaging/systemd", {".service", ".socket", ".timer", ".conf"}),
         ("packaging/sysusers.d", {".conf"}),
     )
     for directory, suffixes in selections:
@@ -86,6 +108,12 @@ def release_files(source: Path) -> list[Path]:
         raise ValueError("Release has an incomplete recovery HTTPS contract")
     if RECOVERY_BACKEND_ENTRY in members and not RECOVERY_BACKEND_MEMBERS <= members:
         raise ValueError("Release has an incomplete private recovery contract")
+    if (RECOVERY_TAILSCALE_MEMBERS.intersection(members)
+            and not (RECOVERY_TAILSCALE_MEMBERS | RECOVERY_HTTPS_MEMBERS).issubset(members)):
+        raise ValueError("Release has an incomplete Tailscale recovery contract")
+    if (RECOVERY_RENEWAL_MEMBERS.intersection(members)
+            and not (RECOVERY_RENEWAL_MEMBERS | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_HTTPS_MEMBERS).issubset(members)):
+        raise ValueError("Release has an incomplete Tailscale recovery renewal contract")
     return files
 
 
@@ -141,6 +169,13 @@ def build_release(source: Path, output: Path) -> dict[str, object]:
                 if (any(isinstance(node,ast.Constant) and node.value == RECOVERY_BACKEND_COMMAND for node in ast.walk(tree))
                         and any(source/name not in paths for name in RECOVERY_BACKEND_MEMBERS)):
                     raise ValueError("Release runtime requires the private recovery contract")
+                if (any(isinstance(node, ast.Constant) and isinstance(node.value, str)
+                        and node.value in RECOVERY_TAILSCALE_COMMANDS for node in ast.walk(tree))
+                        and any(source / name not in paths for name in RECOVERY_HTTPS_MEMBERS | RECOVERY_TAILSCALE_MEMBERS)):
+                    raise ValueError("Release runtime requires the Tailscale recovery contract")
+                if (any(isinstance(node, ast.Constant) and node.value == RECOVERY_RENEWAL_COMMAND for node in ast.walk(tree))
+                        and any(source / name not in paths for name in RECOVERY_RENEWAL_MEMBERS)):
+                    raise ValueError("Release runtime requires the Tailscale recovery renewal units")
                 if (any(isinstance(node,ast.Constant) and node.value == UPGRADE_OBSERVER_COMMAND for node in ast.walk(tree))
                         and any(source/name not in paths for name in UPGRADE_OBSERVER_MEMBERS)):
                     raise ValueError('Release runtime requires the independent upgrade observer contract')

@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import socket
 import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from orbis_sentinel import recovery_https_edge as edge, recovery_https_install as install, recovery_sessions, runtime
+from orbis_sentinel import recovery_https_edge as edge, recovery_https_install as install, recovery_listener_install as listener, recovery_sessions, recovery_tailscale, recovery_tailscale_units, runtime
 from orbis_sentinel.bootstrap_source import PrivateDirectory, decode, digest, encoded
 
 
@@ -74,6 +76,24 @@ class EdgeEffectiveProfileTests(unittest.TestCase):
         self.service['InvocationID'] = 'b'*32
         self.assertNotEqual(self.attachment.observe(self.system),before)
         self.attachment.loaded_credentials.assert_called_with(901,self.attachment)
+
+    def test_dedicated_attachment_retains_the_existing_reviewed_layout(self):
+        public = SimpleNamespace(request={**self.request,'schema':install.TAILSCALE_REQUEST})
+        for selected, schema in ((None,install.SELECTED_ATTACH_SCHEMA),(install.ATTACH_SCHEMA,install.ATTACH_SCHEMA),
+                                 (install.SELECTED_ATTACH_SCHEMA,install.SELECTED_ATTACH_SCHEMA)):
+            for filename in (install.ATTACHMENT,'.'+install.ATTACHMENT+'.pending'):
+                def read(_, name, *, optional):
+                    self.assertTrue(optional)
+                    return encoded({'schema':selected}) if selected and name == filename else None
+                with self.subTest(selected=selected,filename=filename), mock.patch.object(install,'_read',side_effect=read):
+                    attachment = install.EdgeAttachment(self.attachment.packet,public,self.attachment.root)
+                    self.assertEqual(attachment.value()['schema'],schema)
+                    credential = attachment.root.path/'active'/install.SELECTED_ATTACH_CREDENTIAL
+                    self.assertEqual(os.fsencode(credential) in attachment.bytes(),schema == install.SELECTED_ATTACH_SCHEMA)
+                    self.assertEqual(os.fsencode(attachment.profile) in attachment.bytes(),schema == install.ATTACH_SCHEMA)
+        with (mock.patch.object(install,'_read',return_value=encoded({'schema':install.SELECTED_ATTACH_SCHEMA})),
+              self.assertRaises(ValueError)):
+            install.EdgeAttachment(self.attachment.packet,public,self.attachment.root)
 
     def test_foreign_command_execution_policy_and_security_fields_are_refused(self):
         original = self.service.copy()
@@ -506,6 +526,338 @@ class InstallerTests(unittest.TestCase):
             return real_openssl(*args, **kwargs)
         return mock.patch.object(install, '_ssl', side_effect=openssl)
 
+    def online_inputs(self, *, wrong_name=False, bad_key=False):
+        inputs = self.area / 'online-inputs'
+        inputs.mkdir(mode=0o700)
+        value = {'schema': install.ONLINE_INPUT, 'dashboardHost': 'dashboard.test', 'bind': self.profile['bind'],
+                 'allow': self.profile['allow'], 'listenPort': 9443, 'upstreamPort': 9444}
+        config = install._online_profile(value)
+        self.imported_fixture(inputs, {'profile': config, 'operationId': INSTALL, 'installationId': OTHER, 'previous': None},
+                              wrong_name=wrong_name, bad_key=bad_key)
+        (inputs / 'import-chain.pem').rename(inputs / 'chain.pem')
+        (inputs / 'import-key.pem').rename(inputs / 'key.pem')
+        self.write(inputs / 'provisioning.json', encoded(value))
+        plan = {'root': str(self.main), 'context': 'default'}
+        observed = {'installationRoot': list(self.main_identity.identity)}
+        self.custody = self.start(mock.patch.object(install.publisher, '_selected_copy',
+                                                  return_value=(plan, {}, observed)))
+        self.site = self.start(mock.patch.object(install, '_online_site',
+                                               return_value=('installation-fixture', ['dashboard.test'], [443])))
+        self.resolver = self.start(mock.patch.object(install, '_require_recovery_dns'))
+        return inputs, self.area / 'installer-selection', 'd' * 64
+
+    def local_inputs(self):
+        selection = self.area / 'installer-selection'
+        selection.mkdir(mode=0o700)
+        plan = {'root': str(self.main), 'context': 'default'}
+        copied = {'installationRoot': list(self.main_identity.identity), 'inventory': {}}
+        self.custody = self.start(mock.patch.object(install.publisher, '_selected_copy', return_value=(plan, {}, copied)))
+        inventory = mock.Mock(bootstrap_executions=())
+
+        @contextmanager
+        def open_inventory(files):
+            self.assertEqual(files, {})
+            yield inventory
+
+        self.start(mock.patch.object(install.CollectorExecutionInventory, 'open_installed', side_effect=open_inventory))
+        self.observed = mock.Mock()
+        self.observed.local_daemon.return_value = 'installation-fixture'
+        host, product = mock.Mock(), mock.Mock()
+        self.product = product
+        product.OriginObservations.return_value = self.observed
+        self.start(mock.patch.object(install._ByteModules, 'load', side_effect=lambda name, _: (
+            host if name == 'orbis-host.py' else product)))
+        self.online = self.start(mock.patch.object(install, '_online_site', side_effect=AssertionError('Proxy consulted')))
+        self.resolver = self.start(mock.patch.object(install, '_require_recovery_dns', side_effect=AssertionError('DNS consulted')))
+        return selection, 'b' * 64
+
+    def guided_tailscale_inputs(self):
+        selection, copy_sha = self.local_inputs()
+        inputs = self.area / 'tailnet-inputs'
+        inputs.mkdir(mode=0o700)
+        value = {
+            'schema': install.TAILSCALE_INPUT, 'origin': 'https://recovery.example.ts.net:9443',
+            'tailnet': 'example.test', 'nodeId': 'nFixture', 'tag': 'tag:recovery', 'relayPort': 9445,
+        }
+        self.write(inputs / 'provisioning.json', encoded(value))
+        units = recovery_tailscale_units
+        self.package['launcher'] = '/opt/orbis-sentinel/releases/1.0.0/bin/orbis-sentinel'
+        self.package['relayTemplates'] = {name: (SOURCE / 'packaging/systemd' / name).read_bytes()
+                                         for name in (*units.NAMES, units.BOOT)}
+        state = {'Running': True, 'Paused': False, 'Restarting': False}
+        main = {'Id': 'main', 'State': state}
+        proxy = {'Id': 'proxy', 'State': state,
+                 'HostConfig': {'PortBindings': {
+                     '80/tcp': [{'HostIp': '192.168.50.9', 'HostPort': '8080'}],
+                     '443/tcp': [{'HostIp': '192.168.50.9', 'HostPort': '8443'}],
+                 }}}
+        self.observed.named.side_effect = {'runtipi': main, 'runtipi-reverse-proxy': proxy}.__getitem__
+        self.observed.inspect.side_effect = {'main': main, 'proxy': proxy}.__getitem__
+        self.observed._running_facts.side_effect = lambda item: item
+        self.product._origin_common_ports.return_value = {'http': 8080, 'https': 8443}
+        self.product._origin_dashboard_hosts.return_value = ['dashboard.test', 'orbis.local']
+        return inputs, selection, copy_sha, value
+
+    def test_guided_tailscale_prepares_exact_native_review_and_preserves_existing_transport(self):
+        inputs, selection, copy_sha, value = self.guided_tailscale_inputs()
+        config, node = install._tailscale_input(value)
+        material = self.area / 'fixture-import'
+        material.mkdir(mode=0o700)
+        _, chain = self.imported_fixture(material, {'schema': install.TAILSCALE_REQUEST, 'profile': config,
+                                                   'operationId': INSTALL, 'installationId': OTHER, 'previous': None})
+        pair = (material / 'import-key.pem').read_bytes() + chain
+        with (mock.patch.object(recovery_tailscale, 'verify_transport_binding') as check,
+              mock.patch.object(recovery_tailscale, 'request_recovery_certificate', return_value=pair) as fetch,
+              self.fixture_trust()):
+            review = self.writer.prepare_tailscale(inputs, selection, copy_sha)
+            self.assertEqual(self.writer.prepare_tailscale(inputs, selection, copy_sha), review)
+            fetch.assert_called_once_with(node, config)
+            check.assert_called_with(node, config)
+            self.assertEqual(review['phase'], 'https-awaits-approval')
+            folder = self.state / 'operations' / review['operationId']
+            request = decode((folder / 'request.json').read_bytes())
+            self.assertTrue(request['nativeCertificate'])
+            self.assertTrue(request['boot'])
+            self.assertEqual(request['dashboardHosts'], ['dashboard.test', 'orbis.local'])
+            self.assertEqual(request['dashboardHttpsPorts'], [8443])
+            self.assertEqual(self.product._origin_common_ports.call_args.args[2], '192.168.50.9')
+            self.assertEqual(request['installationId'], digest(encoded({
+                'root': str(self.main), 'context': 'default', 'daemon': 'installation-fixture',
+                'rootIdentity': self.main_identity.identity})))
+            self.assertFalse((folder / 'approval.json').exists())
+            self.assertFalse((self.state / 'active').exists())
+            self.assertEqual(self.system.events, [])
+            self.custody.side_effect = ValueError('fixture changed installation custody')
+            with self.assertRaisesRegex(ValueError, 'changed installation custody'):
+                self.writer.prepare_tailscale(inputs, selection, copy_sha)
+            self.writer.apply(*self.initial())
+            self.assertEqual(self.writer.prepare_tailscale(inputs, selection, copy_sha), {'phase': 'https-existing-configuration'})
+            self.assertEqual((self.state / 'active').readlink(), Path('generations') / INSTALL)
+            fetch.assert_called_once()
+        self.online.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_guided_tailscale_reuses_the_verified_edge_without_issuing_a_new_certificate(self):
+        inputs, selection, copy_sha, value = self.guided_tailscale_inputs()
+        config, _ = install._tailscale_input(value)
+        material = self.area / 'fixture-import'
+        material.mkdir(mode=0o700)
+        _, chain = self.imported_fixture(material, {'schema': install.TAILSCALE_REQUEST, 'profile': config,
+                                                   'operationId': INSTALL, 'installationId': OTHER, 'previous': None})
+        pair = (material / 'import-key.pem').read_bytes() + chain
+        with (mock.patch.object(recovery_tailscale, 'verify_transport_binding') as check,
+              mock.patch.object(recovery_tailscale, 'request_recovery_certificate', return_value=pair) as fetch,
+              self.fixture_trust()):
+            review = self.writer.prepare_tailscale(inputs, selection, copy_sha)
+            operation = review['operationId']
+            folder = self.state / 'operations' / operation
+            request = decode((folder / 'request.json').read_bytes())
+            applied = self.writer.apply(*self.approve(operation, folder, request))
+            check.side_effect = ValueError('Tailscale is stopped')
+            self.assertEqual(self.writer.prepare_tailscale(inputs, selection, copy_sha),
+                             {**applied, 'phase': 'https-transport-configured'})
+            self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+            fetch.assert_called_once()
+            self.write(self.state / install.ATTACHMENT, b'{}')
+            self.assertEqual(self.writer.prepare_tailscale(inputs, selection, copy_sha),
+                             {'phase': 'https-existing-configuration'})
+
+    def test_guided_tailscale_refuses_dashboard_collisions_and_changed_provisioning(self):
+        inputs, selection, copy_sha, value = self.guided_tailscale_inputs()
+        with mock.patch.object(recovery_tailscale, 'request_recovery_certificate') as fetch:
+            for ports in ({'http': 9445, 'https': 8443}, {'http': 8080, 'https': 9443}):
+                self.product._origin_common_ports.return_value = ports
+                with self.assertRaises(ValueError):
+                    self.writer.prepare_tailscale(inputs, selection, copy_sha)
+            self.assertEqual(list((self.state / 'operations').iterdir()), [])
+            fetch.assert_not_called()
+        self.product._origin_common_ports.return_value = {'http': 8080, 'https': 8443}
+        config, _ = install._tailscale_input(value)
+        material = self.area / 'fixture-import'
+        material.mkdir(mode=0o700)
+        _, chain = self.imported_fixture(material, {'schema': install.TAILSCALE_REQUEST, 'profile': config,
+                                                   'operationId': INSTALL, 'installationId': OTHER, 'previous': None})
+        pair = (material / 'import-key.pem').read_bytes() + chain
+
+        def changed(*_):
+            self.write(inputs / 'provisioning.json', encoded({**value, 'tag': 'tag:other'}))
+            return pair
+
+        with (mock.patch.object(recovery_tailscale, 'verify_transport_binding'),
+              mock.patch.object(recovery_tailscale, 'request_recovery_certificate', side_effect=changed),
+              self.fixture_trust()):
+            with self.assertRaises(ValueError):
+                self.writer.prepare_tailscale(inputs, selection, copy_sha)
+        [retained] = list((self.state / 'operations').iterdir())
+        self.assertFalse((retained / install.NATIVE_CERTIFICATE_PAIR).exists())
+        self.assertFalse((retained / 'review.json').exists())
+        self.assertEqual(self.system.events, [])
+
+    def test_local_signed_preparation_and_apply_replay_without_a_provider_or_proxy(self):
+        args = self.local_inputs()
+        review = self.writer.prepare_local(*args)
+        self.assertEqual(self.writer.prepare_local(*args), review)
+        self.assertEqual(review['phase'], 'https-awaits-approval')
+        operation = review['operationId']
+        folder = self.state / 'operations' / operation
+        request = decode((folder / 'request.json').read_bytes())
+        self.assertEqual(request['schema'], install.LOCAL_REQUEST)
+        self.assertEqual(request['profile'], install._local_profile())
+        self.assertEqual(os.stat(folder / 'review.json').st_mode & 0o777, 0o600)
+        self.assertEqual(self.system.events, [])
+        self.assertFalse((folder / 'approval.json').exists())
+        self.assertFalse((self.state / 'authority').exists())
+        with self.assertRaises((OSError, ValueError)):
+            self.writer.apply(operation, review['reviewSha256'], OTHER)
+        approved = self.approve(operation, folder, request)
+        self.observed.local_daemon.return_value = 'crossed-fixture'
+        with self.assertRaises(ValueError):
+            self.writer.apply(*approved)
+        self.assertEqual(self.system.events, [])
+        self.observed.local_daemon.return_value = 'installation-fixture'
+        result = self.writer.apply(*approved)
+        self.assertEqual(result['phase'], 'https-transport-verified')
+        self.assertEqual(decode((folder / 'complete.json').read_bytes())['scope'], 'https-transport-only')
+        self.assertEqual(self.writer.prepare_local(*args), {**result, 'phase': 'https-transport-configured'})
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+        with mock.patch.object(self.observed, 'local_daemon', side_effect=OSError('Fixture Docker offline')):
+            ca = self.writer.export_ca(operation)
+        self.assertEqual(ca['origin'], edge.LOCAL_ORIGIN)
+        self.assertEqual(ca['receiptSha256'], result['receiptSha256'])
+        install._local_ca_scope(ca['caCertificatePem'].encode('ascii'))
+        generation = self.state / 'generations' / operation
+        context = ssl.create_default_context(cadata=ca['caCertificatePem'])
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(context.get_ca_certs()[0]['subject'], ((('commonName', 'Orbis Recovery localhost'),),))
+        self.assertEqual(install._certificate_sha((generation / 'trust.pem').read_bytes()), ca['caCertificateSha256'])
+        self.assertNotIn('PRIVATE KEY', ca['caCertificatePem'])
+        self.online.assert_not_called()
+        self.resolver.assert_not_called()
+
+        served = edge.server_context(str(generation / 'chain.pem'), str(generation / 'key.pem'), 'localhost')
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as acceptor:
+            acceptor.bind((edge.LOCAL_BIND, 0))
+            acceptor.listen(2)
+            acceptor.settimeout(2)
+
+            def serve_once():
+                with acceptor.accept()[0] as accepted:
+                    accepted.settimeout(2)
+                    try:
+                        with served.wrap_socket(accepted, server_side=True) as secured:
+                            secured.sendall(b'verified')
+                    except ssl.SSLError:
+                        pass
+
+            for client in (context, ssl.create_default_context()):
+                worker = threading.Thread(target=serve_once)
+                worker.start()
+                try:
+                    with socket.create_connection(acceptor.getsockname(), timeout=2) as connection:
+                        if client is context:
+                            with client.wrap_socket(connection, server_hostname='localhost') as secured:
+                                self.assertEqual(secured.recv(8), b'verified')
+                        else:
+                            with self.assertRaises(ssl.SSLCertVerificationError):
+                                client.wrap_socket(connection, server_hostname='localhost')
+                finally:
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+
+        external = self.area / 'outside-scope'
+        external.mkdir(mode=0o700)
+        with PrivateDirectory(self.state / 'authority') as authority, PrivateDirectory(external) as candidate:
+            self.write(candidate.path / 'key.pem', install._key())
+            wrong = {**request, 'profile': {**request['profile'], 'origin': 'https://unrelated.example:9443'}}
+            wrong_chain = install._issue(candidate, authority, wrong)
+            self.write(candidate.path / 'chain.pem', wrong_chain)
+            with self.assertRaises(ValueError):
+                install._validate_pair(candidate, 'unrelated.example', 'local', wrong_chain, ca['caCertificatePem'].encode('ascii'))
+
+    def test_local_preparation_preserves_an_existing_configured_recovery_generation(self):
+        result = self.writer.apply(*self.initial())
+        selector = (self.state / 'active').readlink()
+        stages = set((self.state / 'operations').iterdir())
+        self.assertEqual(self.writer.prepare_local(*self.local_inputs()), {'phase': 'https-existing-configuration'})
+        self.assertEqual((self.state / 'active').readlink(), selector)
+        self.assertEqual(set((self.state / 'operations').iterdir()), stages)
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+        self.assertEqual(self.writer.export_ca(result['operationId'])['origin'], self.profile['origin'])
+
+    def test_local_scope_refuses_any_other_listener_and_crossed_selected_copy(self):
+        args = self.local_inputs()
+        self.observed.local_daemon.side_effect = ['fixture-daemon-a', 'fixture-daemon-b']
+        with self.assertRaises(ValueError):
+            self.writer.prepare_local(*args)
+        self.assertEqual(list((self.state / 'operations').iterdir()), [])
+        self.observed.local_daemon.side_effect = None
+        result = self.writer.prepare_local(*args)
+        operation = result['operationId']
+        request = decode((self.state / 'operations' / operation / 'request.json').read_bytes())
+        profile = request['profile']
+        for change in ({'origin': 'https://localhost:9445'}, {'bind': '127.0.0.2'},
+                       {'allow': '10.0.0.0/8'}, {'upstreamPort': 9445}, {'origin': 'https://recovery.example:9443'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                install._check_request({**request, 'profile': {**profile, **change}}, operation)
+        self.custody.side_effect = ValueError('Selected Host copy changed')
+        with self.assertRaisesRegex(ValueError, 'Host copy changed'):
+            self.writer.review(operation)
+        self.assertEqual(self.system.events, [])
+
+    def test_online_preparation_holds_listener_until_exact_root_approval(self):
+        args = self.online_inputs()
+        with self.fixture_trust():
+            review = self.writer.prepare_online(*args)
+            self.assertEqual(self.writer.prepare_online(*args), review)
+        operation = review['operationId']
+        folder = self.state / 'operations' / operation
+        request = decode((folder / 'request.json').read_bytes())
+        self.assertEqual(request['schema'], install.ONLINE_REQUEST)
+        self.assertEqual(request['profile']['origin'], 'https://recovery.dashboard.test:9443')
+        self.assertEqual(request['provisioning']['hostCopySha256'], args[-1])
+        self.assertEqual(review['phase'], 'https-awaits-approval')
+        self.assertFalse((folder / 'approval.json').exists())
+        self.assertEqual(self.system.events, [])
+        self.assertEqual((folder / 'import-key.pem').stat().st_mode & 0o777, 0o600)
+        self.assertFalse(any(self.state.glob('.online-tls-*')))
+        approved = self.approve(operation, folder, request)
+        self.custody.side_effect = ValueError('Fixture lost exact installed copy')
+        with self.assertRaisesRegex(ValueError, 'exact installed copy'):
+            self.writer.apply(*approved)
+        self.assertEqual(self.system.events, [])
+        self.custody.side_effect = None
+        with self.fixture_trust():
+            result = self.writer.apply(*approved)
+        self.assertEqual(result['phase'], 'https-transport-verified')
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+        self.assertEqual(decode((folder / 'complete.json').read_bytes())['scope'], 'https-transport-only')
+        with self.fixture_trust():
+            replay = self.writer.prepare_online(args[0], args[1].with_name('next-release'), 'f' * 64)
+        self.assertEqual(replay, {**result, 'phase': 'https-transport-configured'})
+        self.assertEqual(list((self.state / 'operations').iterdir()), [folder])
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+
+    def test_online_preparation_refuses_wrong_dns_and_untrusted_leaf(self):
+        args = self.online_inputs()
+        self.resolver.side_effect = ValueError('Fixture has no matching DNS answer')
+        with self.assertRaisesRegex(ValueError, 'matching DNS'):
+            self.writer.prepare_online(*args)
+        self.site.assert_not_called()
+        self.resolver.side_effect = None
+        with self.assertRaises(ValueError):
+            self.writer.prepare_online(*args)
+        self.assertEqual(list((self.state / 'operations').iterdir()), [])
+        self.assertFalse(any(self.state.glob('.online-tls-*')))
+        self.assertEqual(self.system.events, [])
+
+    def test_online_preparation_rejects_a_dashboard_leaf_even_with_trusted_chain(self):
+        args = self.online_inputs(wrong_name=True)
+        with self.fixture_trust(), self.assertRaises(ValueError):
+            self.writer.prepare_online(*args)
+        self.assertEqual(list((self.state / 'operations').iterdir()), [])
+        self.assertEqual(self.system.events, [])
+
     def test_explicit_import_binds_only_approved_leaf_and_private_key(self):
         folder, request = self.draft(INSTALL, mode='import')
         trust, chain = self.imported_fixture(folder, request)
@@ -525,6 +877,226 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.writer.export_ca(INSTALL)
 
+    def test_tailscale_import_requires_its_exact_dedicated_route_and_keeps_local_tls_only_receipt(self):
+        profile = {**self.profile, 'origin': 'https://recovery.example.ts.net:9443',
+                   'bind': '127.0.0.2', 'allow': '127.0.0.0/8'}
+        binding = {'tailnet': 'example.test', 'nodeId': 'nFixture', 'tag': 'tag:recovery', 'relayPort': 9445}
+        self.package['launcher'] = '/opt/orbis-sentinel/releases/1.0.0/bin/orbis-sentinel'
+        self.package['relayTemplates'] = {name: (SOURCE / 'packaging/systemd' / name).read_bytes()
+                                         for name in recovery_tailscale_units.NAMES}
+        folder, request = self.draft(INSTALL, schema=install.TAILSCALE_REQUEST, mode='import',
+                                     profile=profile, tailscale=binding)
+        _, chain = self.imported_fixture(folder, request)
+        for change in ({'schema': install.REQUEST}, {'mode': 'local'},
+                       {'profile': {**profile, 'bind': '127.0.0.1'}},
+                       {'profile': {**profile, 'origin': 'https://recovery.dashboard.test:9443'}},
+                       {'tailscale': {**binding, 'relayPort': 9444}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                install._check_request({**request, **change}, INSTALL)
+        with mock.patch.object(recovery_tailscale, 'verify_transport_binding') as observed:
+            args = self.approve(INSTALL, folder, request)
+            observed.assert_called_once_with(binding, profile)
+            plan_file = folder / recovery_tailscale_units.PLAN_FILE
+            plan_body = plan_file.read_bytes()
+            self.assertEqual(plan_file.stat().st_mode & 0o777, 0o600)
+            review = decode((folder / 'review.json').read_bytes())
+            self.assertEqual(review['tailscaleRelayUnitsSha256'], digest(plan_body))
+            self.assertEqual(decode(plan_body)['listen'], '127.0.0.1:9445')
+            self.assertNotIn(b'127.0.0.2:9443', plan_body)
+            self.write(plan_file, plan_body.replace(b'127.0.0.1:9445', b'0.0.0.0:9445'))
+            with self.assertRaises(ValueError):
+                self.writer.apply(*args)
+            self.assertEqual(self.system.events, [])
+            self.write(plan_file, plan_body)
+            observed.side_effect = ValueError('Fixture Tailscale daemon unavailable')
+            with self.assertRaisesRegex(ValueError, 'daemon unavailable'):
+                self.writer.apply(*args)
+            self.assertEqual(self.system.events, [])
+            observed.side_effect = None
+            with self.fixture_trust():
+                result = self.writer.apply(*args)
+            self.assertEqual(result['phase'], 'https-transport-verified')
+            self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+            observed.assert_called_with(binding, profile)
+        receipt = decode((folder / 'complete.json').read_bytes())
+        self.assertEqual(receipt['scope'], 'https-transport-only')
+        self.assertEqual((self.state / 'generations' / INSTALL / 'chain.pem').read_bytes(), chain)
+        self.assertEqual(install.verify_listener_route(request, profile['origin'], 9444),
+                         edge.TAILSCALE_INGRESS)
+        for crossed in ({'schema': install.REQUEST}, {'profile': {**profile, 'bind': '127.0.0.1'}},
+                        {'tailscale': {**binding, 'relayPort': 9444}}):
+            with self.subTest(crossed=crossed), self.assertRaises(ValueError):
+                install.verify_listener_route({**request, **crossed}, profile['origin'], 9444)
+
+    def test_tailscale_boot_requires_explicit_v3_approval_of_exact_service_and_dependency(self):
+        profile = {**self.profile, 'origin': 'https://recovery.example.ts.net:9443',
+                   'bind': '127.0.0.2', 'allow': '127.0.0.0/8'}
+        binding = {'tailnet': 'example.test', 'nodeId': 'nFixture', 'tag': 'tag:recovery', 'relayPort': 9445}
+        units = recovery_tailscale_units
+        self.package['launcher'] = '/opt/orbis-sentinel/releases/1.0.0/bin/orbis-sentinel'
+        self.package['relayTemplates'] = {name: (SOURCE / 'packaging/systemd' / name).read_bytes()
+                                         for name in (*units.NAMES, units.BOOT)}
+        folder, request = self.draft(INSTALL, schema=install.TAILSCALE_REQUEST, mode='import',
+                                     profile=profile, tailscale=binding, boot=True)
+        self.imported_fixture(folder, request)
+        for invalid in (False, 1, 'true', None):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                install._check_request({**request, 'boot': invalid}, INSTALL)
+        with self.assertRaises(ValueError):
+            install._check_request({**request, 'schema': install.REQUEST}, INSTALL)
+        with mock.patch.object(recovery_tailscale, 'verify_transport_binding') as observed:
+            args = self.approve(INSTALL, folder, request)
+            plan_file = folder / units.PLAN_FILE
+            plan_body = plan_file.read_bytes()
+            review = decode((folder / 'review.json').read_bytes())
+            self.assertEqual(review['tailscaleRelayUnitsSha256'], digest(plan_body))
+            self.assertEqual(decode(plan_body)['boot']['wants'], f'{units.BOOT_WANTS}/{units.BOOT}')
+            self.assertIn('--revalidate-recovery-tailscale-boot', decode(plan_body)['boot']['unit'])
+            self.write(plan_file, plan_body.replace(b'multi-user.target.wants', b'sockets.target.wants'))
+            with self.assertRaises(ValueError):
+                self.writer.apply(*args)
+            self.assertEqual(self.system.events, [])
+            self.write(plan_file, plan_body)
+            with self.fixture_trust():
+                self.assertEqual(self.writer.apply(*args)['phase'], 'https-transport-verified')
+            observed.assert_called_with(binding, profile)
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+        self.assertEqual(decode((folder / 'complete.json').read_bytes())['scope'], 'https-transport-only')
+
+    def native_certificate_draft(self, operation=INSTALL, *, previous=None, boot=False):
+        profile = {**self.profile, 'origin': 'https://recovery.example.ts.net:9443',
+                   'bind': '127.0.0.2', 'allow': '127.0.0.0/8'}
+        binding = {'tailnet': 'example.test', 'nodeId': 'nFixture', 'tag': 'tag:recovery', 'relayPort': 9445}
+        self.package['launcher'] = '/opt/orbis-sentinel/releases/1.0.0/bin/orbis-sentinel'
+        self.package['relayTemplates'] = {name: (SOURCE / 'packaging/systemd' / name).read_bytes()
+                                         for name in recovery_tailscale_units.NAMES}
+        if boot:
+            name = recovery_tailscale_units.BOOT
+            self.package['relayTemplates'][name] = (SOURCE / 'packaging/systemd' / name).read_bytes()
+        return self.draft(operation, schema=install.TAILSCALE_REQUEST, mode='import', profile=profile, previous=previous,
+                          tailscale=binding, nativeCertificate=True, **({'boot': True} if boot else {}))
+
+    def test_native_certificate_is_reviewed_once_and_never_refetched_on_apply(self):
+        folder, request = self.native_certificate_draft()
+        inputs = self.area / 'fixture-inputs'
+        inputs.mkdir(mode=0o700)
+        _, chain = self.imported_fixture(inputs, request)
+        key = (inputs / 'import-key.pem').read_bytes()
+        combined = key + chain
+        retained = folder / install.NATIVE_CERTIFICATE_PAIR
+        with (mock.patch.object(recovery_tailscale, 'verify_transport_binding'),
+              mock.patch.object(recovery_tailscale, 'request_recovery_certificate', return_value=combined) as fetch,
+              self.fixture_trust()):
+            with self.assertRaises(FileNotFoundError):
+                self.writer.apply(INSTALL, '7' * 64, '8' * 64)
+            fetch.assert_not_called()
+            approved = self.approve(INSTALL, folder, request)
+            self.assertEqual(self.writer.review(INSTALL)['reviewSha256'], approved[1])
+            fetch.assert_called_once_with(request['tailscale'], request['profile'])
+            self.assertEqual(retained.read_bytes(), combined)
+            self.assertEqual(retained.stat().st_mode & 0o777, 0o600)
+            review = decode((folder / 'review.json').read_bytes())
+            self.assertEqual(review['imports'], {'import-chain.pem': digest(chain), 'import-key.pem': digest(key)})
+            self.assertNotIn(key, (folder / 'review.json').read_bytes())
+            self.assertEqual(self.system.events, [])
+            retained.unlink()
+            with self.assertRaises(FileNotFoundError):
+                self.writer.review(INSTALL)
+            self.write(retained, combined)
+            self.assertEqual(self.writer.apply(*approved)['phase'], 'https-transport-verified')
+            fetch.assert_called_once()
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+        self.assertEqual((self.state / 'generations' / INSTALL / 'chain.pem').read_bytes(), chain)
+        self.assertFalse(any(self.state.glob('.native-tls-*')))
+
+    def test_native_certificate_refuses_wrong_hostname_and_retains_existing_local_transport(self):
+        folder, request = self.native_certificate_draft(OTHER)
+        inputs = self.area / 'fixture-inputs'
+        inputs.mkdir(mode=0o700)
+        _, chain = self.imported_fixture(inputs, request, wrong_name=True)
+        key = (inputs / 'import-key.pem').read_bytes()
+        with (mock.patch.object(recovery_tailscale, 'verify_transport_binding'),
+              mock.patch.object(recovery_tailscale, 'request_recovery_certificate', return_value=key + chain) as fetch,
+              self.fixture_trust()):
+            with self.assertRaises(ValueError):
+                self.writer.review(OTHER)
+            self.assertFalse((folder / install.NATIVE_CERTIFICATE_PAIR).exists())
+            self.assertFalse((folder / 'review.json').exists())
+            self.assertEqual(self.system.events, [])
+            fetch.assert_called_once()
+            self.writer.apply(*self.initial())
+            with self.assertRaises(ValueError):
+                self.writer.review(OTHER)
+            fetch.assert_called_once()
+            self.assertEqual((self.state / 'active').readlink(), Path('generations') / INSTALL)
+
+    def test_native_certificate_renewal_waits_for_a_new_later_expiring_leaf(self):
+        folder, request = self.native_certificate_draft()
+        inputs = self.area / 'fixture-inputs'
+        inputs.mkdir(mode=0o700)
+        _, chain = self.imported_fixture(inputs, request)
+        key = (inputs / 'import-key.pem').read_bytes()
+        with (mock.patch.object(recovery_tailscale, 'verify_transport_binding'),
+              mock.patch.object(recovery_tailscale, 'request_recovery_certificate', return_value=key + chain) as fetch,
+              mock.patch.object(install.EdgeInstall, '_package', side_effect=self.writer._package),
+              self.fixture_trust()):
+            prior = self.writer.apply(*self.approve(INSTALL, folder, request))
+            prior_folder = folder
+            old = decode((folder / 'complete.json').read_bytes())
+            anchor = {'generation': INSTALL, 'receiptSha256': prior['receiptSha256'],
+                      'profileSha256': old['profileSha256'], 'certificateSha256': old['certificateSha256']}
+            with install.held_tailscale_public_edge(anchor, request['installationId'], self.check_package) as retained:
+                self.assertEqual(retained.reference, anchor)
+            folder, successor = self.native_certificate_draft(ROTATE, previous={
+                'generation': INSTALL, 'receiptSha256': prior['receiptSha256']})
+            with self.assertRaisesRegex(ValueError, 'has not been renewed'):
+                self.writer.review(ROTATE)
+            self.assertFalse((folder / install.NATIVE_CERTIFICATE_PAIR).exists())
+            self.assertEqual((self.state / 'active').readlink(), Path('generations') / INSTALL)
+
+            renewed = self.area / 'renewed-fixture'
+            renewed.mkdir(mode=0o700)
+            self.write(renewed / 'key.pem', key)
+            openssl = install._ssl
+
+            def extended_leaf(*args, **kwargs):
+                if '-days' in args:
+                    days = args.index('-days') + 1
+                    args = (*args[:days], '91', *args[days + 1:])
+                return openssl(*args, **kwargs)
+
+            with (PrivateDirectory(self.ca_fixture.parent) as authority, PrivateDirectory(renewed) as material,
+                  mock.patch.object(install, '_ssl', side_effect=extended_leaf)):
+                next_chain = install._issue(material, authority, successor)
+            fetch.return_value = key + next_chain
+            new = self.writer.apply(*self.approve(ROTATE, folder, successor))
+            self.assertEqual(new['phase'], 'https-transport-verified')
+            self.assertEqual((self.state / 'active').readlink(), Path('generations') / ROTATE)
+            self.assertEqual((self.state / 'generations' / INSTALL / 'chain.pem').read_bytes(), chain)
+            self.assertEqual((self.state / 'generations' / ROTATE / 'chain.pem').read_bytes(), next_chain)
+            self.assertEqual(fetch.call_count, 3)
+            with self.assertRaises(ValueError), install.held_public_edge(anchor, request['installationId'], self.check_package):
+                pass
+            after_old_expiry = old['leafExpiresAtSec'] + 1
+            with mock.patch.object(install.time, 'time', return_value=after_old_expiry):
+                with install.held_tailscale_public_edge(anchor, request['installationId'], self.check_package) as retained:
+                    self.assertEqual(retained.reference['generation'], ROTATE)
+                    self.assertEqual(retained.reference['receiptSha256'], new['receiptSha256'])
+                    self.assertEqual(retained.facts['certificateSha256'], install._certificate_sha(next_chain))
+                for field in ('receiptSha256', 'profileSha256', 'certificateSha256'):
+                    crossed = {**anchor, field: '9' * 64}
+                    with self.subTest(field=field), self.assertRaises(ValueError):
+                        with install.held_tailscale_public_edge(crossed, request['installationId'], self.check_package):
+                            pass
+            approval = prior_folder / 'approval.json'
+            previous_approval = approval.read_bytes()
+            try:
+                with self.assertRaises(ValueError), install.held_tailscale_public_edge(
+                        anchor, request['installationId'], self.check_package):
+                    self.write(approval, encoded({**decode(previous_approval), 'approvalId': '8' * 64}))
+            finally:
+                self.write(approval, previous_approval)
+
     def test_import_refuses_wrong_san_before_any_socket(self):
         folder, request = self.draft(INSTALL, mode='import')
         self.imported_fixture(folder, request, wrong_name=True, bad_key=True)
@@ -533,6 +1105,200 @@ class InstallerTests(unittest.TestCase):
             self.writer.apply(*params)
         self.assertEqual(self.system.events, [])
         self.assertTrue((self.state / 'writer-fence.json').exists())
+
+    def test_attached_renewal_replays_lost_restart_and_restores_a_rejected_successor(self):
+        first_folder, request = self.native_certificate_draft(boot=True)
+        inputs = self.area/'fixtures'
+        inputs.mkdir(mode=0o700)
+        _, first_chain = self.imported_fixture(inputs, request)
+        key = (inputs/'import-key.pem').read_bytes()
+        units = self.area/'units'
+        units.mkdir(mode=0o700)
+        setup_path = self.area/'setup.json'
+        operation = '8'*64
+        pair = 'a'*64
+        setup = {'schema':listener.BUILTIN_MARKER,'operationId':operation,'installationId':request['installationId'],
+                 'origin':request['profile']['origin'],'configSha256':'1'*64,
+                 'transport':{'mode':'retained-mtls','pairId':pair}}
+        self.write(setup_path,encoded(setup))
+        openssl = install._ssl
+        command = install._command
+        worker = [100,'1'*32,1000]
+        fail_generation = None
+        fail_certificate = None
+        restart_reply_lost = False
+
+        def next_chain(path, selected, days):
+            path.mkdir(mode=0o700)
+            self.write(path/'key.pem',key)
+            def validity(*args, **kwargs):
+                if '-days' in args:
+                    field = args.index('-days')+1
+                    args = (*args[:field],str(days),*args[field+1:])
+                return openssl(*args, **kwargs)
+            with (PrivateDirectory(self.ca_fixture.parent) as authority,PrivateDirectory(path) as material,
+                  mock.patch.object(install,'_ssl',side_effect=validity)):
+                return install._issue(material,authority,selected)
+
+        def observed(attachment, system):
+            attachment.verify_files()
+            if attachment.public.request['operationId'] != system.serving:
+                raise ValueError('Systemd still presents the prior generation')
+            return {'pid':worker[0],'invocationId':worker[1],'startTicks':worker[2]}
+
+        def owner(attachment):
+            observed(attachment,self.system)
+            if self.system.serving == fail_generation or attachment.public.facts['certificateSha256'] == fail_certificate:
+                raise ValueError('Backend rejected the owner proof')
+
+        def restart():
+            self.system.restart(self.package,request)
+            worker[:] = [worker[0]+1,f'{worker[0]+1:032x}',worker[2]+100]
+
+        def activate(attachment, system, prior, guard):
+            nonlocal restart_reply_lost
+            guard()
+            if worker == prior:
+                restart()
+                if restart_reply_lost:
+                    restart_reply_lost = False
+                    raise OSError('Fixture lost the attached restart reply')
+            return observed(attachment,system)
+
+        def system_command(tool, *args, **kwargs):
+            if tool == install.SYSTEMCTL:
+                self.assertEqual(args,('restart',install.SERVICE))
+                restart()
+                return b''
+            return command(tool,*args,**kwargs)
+
+        with (mock.patch.object(install,'UNIT_ROOT',units),mock.patch.object(listener,'SETUP_CONFIG',setup_path),
+              mock.patch.object(recovery_tailscale,'verify_transport_binding') as daemon,
+              mock.patch.object(recovery_tailscale,'request_recovery_certificate',return_value=key+first_chain) as provider,
+              mock.patch.object(install.EdgeInstall,'_package',side_effect=self.writer._package),
+              self.fixture_trust()):
+            initial = self.writer.apply(*self.approve(INSTALL,first_folder,request))
+            facts = decode((first_folder/'complete.json').read_bytes())
+            anchor = {'generation':INSTALL,'receiptSha256':initial['receiptSha256'],
+                      'profileSha256':facts['profileSha256'],'certificateSha256':facts['certificateSha256']}
+            packet = {'operationId':operation,'installationId':request['installationId'],'pairId':pair,
+                      'markerSha256':digest(encoded(setup)),'pairSha256':'b'*64,
+                      'profileSha256':anchor['profileSha256'],'publicLeafSha256':anchor['certificateSha256'],
+                      'origin':request['profile']['origin'],'listenPort':9444}
+            with (PrivateDirectory(self.state) as root,
+                  install.held_public_edge(anchor,request['installationId'],self.check_package) as original):
+                attachment = install.EdgeAttachment(packet,original,root)
+                attachment.directory.mkdir(mode=0o700,parents=True)
+                attachment.directory.parent.chmod(0o700)
+                attachment.dropin.parent.mkdir(mode=0o755)
+                self.write(attachment.profile,encoded(packet))
+                self.write(attachment.directory/'public.json',encoded(anchor))
+                self.write(attachment.selected_credential,encoded(packet))
+                self.write(self.state/install.ATTACHMENT,encoded(attachment.value()))
+                attachment.dropin.write_bytes(attachment.bytes())
+                attachment.dropin.chmod(0o644)
+                attachment.verify_files()
+            marker = (self.state/install.ATTACHMENT).read_bytes()
+            original_receipt = (first_folder/'complete.json').read_bytes()
+            with (mock.patch.object(install.EdgeAttachment,'observe',autospec=True,side_effect=observed),
+                  mock.patch.object(install.EdgeAttachment,'prove_owner',autospec=True,side_effect=owner),
+                  mock.patch.object(install.EdgeAttachment,'activate',autospec=True,side_effect=activate),
+                  mock.patch.object(install,'_command',side_effect=system_command),
+                  mock.patch.object(self.system,'loaded',create=True)):
+                second_folder, second = self.native_certificate_draft(ROTATE,boot=True,previous={
+                    'generation':INSTALL,'receiptSha256':initial['receiptSha256']})
+                second_pair = key+next_chain(self.area/'second',second,91)
+                provider.return_value = second_pair
+                params = self.approve(ROTATE,second_folder,second)
+                restart_reply_lost = True
+                with self.assertRaisesRegex(OSError,'lost the attached restart'):
+                    self.writer.apply(*params)
+                self.assertFalse((second_folder/'complete.json').exists())
+                self.assertTrue((self.state/'writer-fence.json').is_file())
+                with self.assertRaises(ValueError), install.held_tailscale_public_edge(anchor,request['installationId'],self.check_package):
+                    pass
+                daemon.side_effect = OSError('Provider disconnected during recovery')
+                rotated = self.writer.apply(*params)
+                self.assertEqual(self.writer.apply(*params),rotated)
+                self.assertEqual(self.system.events.count('restart'),1)
+                self.assertFalse((self.state/'writer-fence.json').exists())
+                completion = second_folder/install.ATTACHED_RENEWAL
+                original_completion = completion.read_bytes()
+                with install.held_tailscale_public_edge(anchor,request['installationId'],self.check_package) as current:
+                    self.assertEqual(current.reference['generation'],ROTATE)
+                self.write(completion,encoded({**decode(original_completion),'credentialSha256':'0'*64}))
+                with self.assertRaises(ValueError), install.held_tailscale_public_edge(anchor,request['installationId'],self.check_package):
+                    pass
+                self.write(completion,original_completion)
+                daemon.side_effect = None
+                third_folder, third = self.native_certificate_draft(OTHER,boot=True,previous={
+                    'generation':ROTATE,'receiptSha256':rotated['receiptSha256']})
+                provider.return_value = key+next_chain(self.area/'third',third,92)
+                params = self.approve(OTHER,third_folder,third)
+                fail_generation = OTHER
+                rolled_back = self.writer.apply(*params)
+                self.assertEqual(self.writer.apply(*params),rolled_back)
+                self.assertEqual(rolled_back['phase'],'https-rotation-rolled-back')
+                self.assertEqual(self.system.serving,ROTATE)
+                self.assertEqual(self.system.events.count('restart'),3)
+                self.assertFalse((third_folder/install.ATTACHED_RENEWAL).exists())
+                self.assertFalse((self.state/'writer-fence.json').exists())
+                self.assertEqual(self.writer.renew_tailscale()['phase'], 'https-renewal-not-due')
+                self.assertEqual(provider.call_count,3)
+                journal = self.state/'automatic-renewal'/'candidate.json'
+                with mock.patch.object(install,'RENEWAL_WINDOW_SECONDS',92*24*60*60):
+                    provider.return_value = second_pair
+                    self.assertEqual(self.writer.renew_tailscale()['phase'], 'https-renewal-waiting-for-provider')
+                    provider.side_effect = OSError('Fixture Tailscale daemon is unavailable')
+                    with self.assertRaisesRegex(OSError,'daemon is unavailable'):
+                        self.writer.renew_tailscale()
+                    self.assertEqual(self.system.serving,ROTATE)
+                    self.assertFalse(journal.exists())
+                    provider.side_effect = None
+                    provider.return_value = key+next_chain(self.area/'automatic',third,93)
+                    restart_reply_lost = True
+                    with self.assertRaisesRegex(OSError,'lost the attached restart'):
+                        self.writer.renew_tailscale()
+                    automatic = decode(journal.read_bytes())['operationId']
+                    self.assertEqual(self.system.serving,automatic)
+                    daemon.side_effect = OSError('Provider disconnected during recovery')
+                    result = self.writer.renew_tailscale()
+                    self.assertEqual(result['phase'], 'https-transport-verified')
+                    self.assertEqual(result['operationId'], automatic)
+                    self.assertFalse(journal.exists())
+                    self.assertEqual(self.system.events.count('restart'),4)
+                    with install.held_tailscale_public_edge(anchor,request['installationId'],self.check_package) as current:
+                        self.assertEqual(current.reference['generation'],automatic)
+                    daemon.side_effect = None
+                    retried_chain = next_chain(self.area/'automatic-retry',third,99)
+                    provider.return_value = key+retried_chain
+                    fail_certificate = install._certificate_sha(retried_chain)
+                    day_start = int(time.time()) // 86_400 * 86_400
+                    with (mock.patch.object(install,'RENEWAL_WINDOW_SECONDS',99*86_400),
+                          mock.patch.object(install.time,'time',return_value=day_start+86_395) as clock):
+                        rejected = self.writer.renew_tailscale()
+                        self.assertEqual(rejected['phase'],'https-rotation-rolled-back')
+                        self.assertEqual(self.system.serving,automatic)
+                        self.assertEqual(self.system.events.count('restart'),6)
+                        self.assertFalse(journal.exists())
+                        rejected_record = self.state/'operations'/rejected['operationId']/'rolled-back.json'
+                        recorded_rollback = rejected_record.read_bytes()
+                        fail_certificate = None
+                        self.assertEqual(self.writer.renew_tailscale(),rejected)
+                        self.assertEqual(self.system.events.count('restart'),6)
+                        clock.return_value = day_start+86_405
+                        retried = self.writer.renew_tailscale()
+                        self.assertEqual(retried['phase'],'https-transport-verified')
+                        self.assertNotEqual(retried['operationId'],rejected['operationId'])
+                        self.assertEqual(self.system.serving,retried['operationId'])
+                        self.assertEqual(self.system.events.count('restart'),7)
+                        self.assertEqual(rejected_record.read_bytes(),recorded_rollback)
+                        self.assertFalse(journal.exists())
+                        with install.held_tailscale_public_edge(anchor,request['installationId'],self.check_package) as current:
+                            self.assertEqual(current.reference['generation'],retried['operationId'])
+            self.assertEqual((self.state/install.ATTACHMENT).read_bytes(),marker)
+            self.assertEqual((first_folder/'complete.json').read_bytes(),original_receipt)
+            self.assertEqual(provider.call_count,9)
 
     def test_import_refuses_matching_san_with_wrong_private_key(self):
         folder, request = self.draft(INSTALL, mode='import')
@@ -666,6 +1432,89 @@ class PackageAndDispatchTests(unittest.TestCase):
         with mock.patch.object(edge, 'main', return_value=0) as serve, redirect_stdout(io.StringIO()):
             self.assertEqual(runtime.main(('--recovery-https-edge',)), 0)
             serve.assert_called_once_with()
+
+    def test_runtime_renewal_only_accepts_fixed_protected_inputs_and_reports_rollback(self):
+        command = '--renew-tailscale-recovery-https'
+        writer, verify = mock.Mock(), mock.Mock()
+        with (mock.patch.object(runtime, '_held_recovery_writer') as held,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error):
+            held.return_value.__enter__.return_value = writer, verify
+            writer.run.return_value = {'phase': 'https-renewal-not-due'}
+            self.assertEqual(runtime.main((command,)), 0)
+            held.assert_called_once_with('recovery_https_install', retained_transport=True)
+            writer.run.assert_called_once_with('renew-tailscale', None, None, None, verify_package=verify)
+            self.assertEqual(decode(output.getvalue())['phase'], 'https-renewal-not-due')
+            writer.run.return_value = {'phase': 'https-rotation-rolled-back'}
+            self.assertEqual(runtime.main((command,)), 1)
+            writer.run.side_effect = OSError('private address belongs in protected diagnostics')
+            self.assertEqual(runtime.main((command,)), 1)
+            self.assertIn('device key', error.getvalue())
+            self.assertNotIn('private address', error.getvalue())
+            with self.assertRaises(SystemExit):
+                runtime.main((command, '--https-approval-sha256', ROTATE))
+
+    def test_timer_selector_launches_the_physical_installed_package(self):
+        temporary = tempfile.TemporaryDirectory(prefix='renewal-launcher-')
+        self.addCleanup(temporary.cleanup)
+        area = Path(temporary.name).resolve()
+        release = area / 'releases' / '1.0.0'
+        launch = release / 'bin' / 'orbis-sentinel'
+        runtime_module = release / 'src' / 'orbis_sentinel' / 'runtime.py'
+        for path in (launch, runtime_module):
+            path.parent.mkdir(parents=True)
+        shutil.copyfile(SOURCE / 'bin' / 'orbis-sentinel', launch)
+        runtime_module.write_text(
+            'import json, sys\n'
+            'def main():\n'
+            '    print(json.dumps({"argv": sys.argv, "isolated": sys.flags.isolated, "noCache": sys.dont_write_bytecode}))\n',
+            encoding='utf-8',
+        )
+        current = area / 'current'
+        current.symlink_to(release, target_is_directory=True)
+        command = '--renew-tailscale-recovery-https'
+        observed = subprocess.run(
+            [sys.executable, '-I', '-B', str(current/'bin'/'orbis-sentinel'), command],
+            capture_output=True, timeout=5, check=True)
+        self.assertEqual(decode(observed.stdout), {
+            'argv': [str(launch), command], 'isolated': 1, 'noCache': True,
+        })
+
+    def test_runtime_requires_explicit_protected_preparation_inputs(self):
+        for flag, action in (('--prepare-recovery-https', 'prepare-online'),
+                             ('--prepare-tailscale-recovery-https', 'prepare-tailscale')):
+            command = (flag, '/private/inputs', '--installer-selection', '/private/selection',
+                       '--host-copy-sha256', INSTALL)
+            with mock.patch.object(runtime, '_run_https_install', return_value=0) as run:
+                self.assertEqual(runtime.main(command), 0)
+                run.assert_called_once_with(action, '/private/inputs', None, None,
+                                            selection='/private/selection', copy_sha=INSTALL)
+            with redirect_stderr(io.StringIO()):
+                for args in (command[:-2], (*command, '--https-approval-sha256', OTHER),
+                             (*command, '--observer-socket', '/private/socket')):
+                    with self.subTest(args=args), self.assertRaises(SystemExit):
+                        runtime.main(args)
+
+    def test_runtime_local_prepare_accepts_only_installer_selection_and_copy(self):
+        command = ('--prepare-local-recovery-https', '--installer-selection', '/private/selection',
+                   '--host-copy-sha256', INSTALL)
+        with mock.patch.object(runtime, '_run_https_install', return_value=0) as run:
+            self.assertEqual(runtime.main(command), 0)
+            run.assert_called_once_with('prepare-local', None, None, None, selection='/private/selection', copy_sha=INSTALL)
+        with redirect_stderr(io.StringIO()):
+            for args in (command[:-2], (*command, '--https-approval-sha256', OTHER),
+                         (*command, '--listener-loopback-port', '9999'),
+                         ('--prepare-local-recovery-https', '--prepare-recovery-https', '/private/inputs')):
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    runtime.main(args)
+
+    def test_dns_proof_refuses_missing_or_multiple_addresses(self):
+        profile = {'origin': 'https://recovery.dashboard.test:9443', 'bind': '192.168.50.2'}
+        with mock.patch.object(install, '_command', return_value=b'192.168.50.2\n') as resolve:
+            install._require_recovery_dns(profile)
+            self.assertEqual(resolve.call_args.args[-1], 'recovery.dashboard.test.')
+        for answer in (b'', b'192.168.50.3\n', b'192.168.50.2\n2001:db8::1\n'):
+            with self.subTest(answer=answer), mock.patch.object(install, '_command', return_value=answer), self.assertRaises(ValueError):
+                install._require_recovery_dns(profile)
 
 
 if __name__ == '__main__':

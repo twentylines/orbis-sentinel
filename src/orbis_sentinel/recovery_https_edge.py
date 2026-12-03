@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from .bootstrap_source import decode, digest, encoded, fail, hash_value
 from .controller_return_readiness import APPROVAL, READINESS, RETURN
-from .recovery_gateway import API, ASSETS, BASE, CSP, _ASSETS
+from .recovery_gateway import API, ASSETS, BASE, CSP, LOCAL_EDGE_PUBLICATION, _ASSETS
 
 PROFILE = 'orbis.sentinel-recovery-https-edge.v1'
 FD_NAME = 'recovery-https'
@@ -38,6 +38,12 @@ MAX_CONNECTIONS = 8
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}\Z')
 LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 HOSTNAME = re.compile(rf'{LABEL}(?:\.{LABEL})+\Z')
+LOCAL_ORIGIN = 'https://localhost:9443'
+LOCAL_BIND = '127.0.0.1'
+TAILSCALE_BIND = '127.0.0.2'
+LOCAL_UPSTREAM_PORT = 9444
+LOCAL_INGRESS = 'local-loopback.v1'
+TAILSCALE_INGRESS = 'tailscale-loopback.v1'
 HEADER = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 REQUEST_LINE = re.compile(rb'(GET|POST) (/[^ ]*) HTTP/1\.[01]\Z')
 REPLY_LINE = re.compile(rb'HTTP/1\.[01] ([1-5][0-9]{2}) [ -~]{1,80}\Z')
@@ -55,6 +61,17 @@ REPLIES = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden',
 UNAVAILABLE = (503, JSON, (), b'{"error":"Recovery is temporarily unavailable. Try again shortly."}')
 
 
+def loopback_ingress(origin):
+    if origin == LOCAL_ORIGIN:
+        return LOCAL_INGRESS
+    url = urlsplit(origin)
+    if (url.hostname and len(url.hostname.split('.')) == 4 and url.hostname.endswith('.ts.net')
+            and HOSTNAME.fullmatch(url.hostname) and url.port is not None and 1024 <= url.port <= 65535
+            and origin == f'https://{url.hostname}:{url.port}'):
+        return TAILSCALE_INGRESS
+    return None
+
+
 def profile(body):
     value = decode(body)
     if (encoded(value) != body or set(value) != {'schema', 'origin', 'bind', 'allow', 'upstreamPort'}
@@ -64,7 +81,11 @@ def profile(body):
         fail()
     origin = urlsplit(value['origin'])
     address, allowed = IPv4Address(value['bind']), IPv4Network(value['allow'], strict=True)
-    if (origin.scheme != 'https' or origin.hostname is None or not HOSTNAME.fullmatch(origin.hostname)
+    local = origin.hostname == 'localhost'
+    if (local and (value['origin'], value['bind'], value['upstreamPort']) !=
+            (LOCAL_ORIGIN, LOCAL_BIND, LOCAL_UPSTREAM_PORT)):
+        fail()
+    if (origin.scheme != 'https' or origin.hostname is None or not (local or HOSTNAME.fullmatch(origin.hostname))
             or len(origin.hostname) > 253 or origin.port is None or not 1024 <= origin.port <= 65535
             or value['origin'] != f'https://{origin.hostname}:{origin.port}' or value['upstreamPort'] == origin.port
             or address.is_unspecified or address.is_multicast or address.is_reserved or address.is_link_local
@@ -163,7 +184,8 @@ def _request(connection, config, expires):
     if (headers.get('host') != host or headers.get('origin', origin) != origin
             or headers.get('connection', 'close').lower() not in ('close', 'keep-alive')
             or any(name in headers for name in ('transfer-encoding', 'content-encoding', 'expect', 'upgrade', 'te',
-                                               'trailer', 'forwarded', 'x-real-ip', 'authorization'))
+                                               'trailer', 'forwarded', 'x-real-ip', 'authorization',
+                                               LOCAL_EDGE_PUBLICATION.lower()))
             or any(name.startswith(('x-forwarded-', 'proxy-')) for name in headers)):
         fail()
     safe = {'Host': host, 'Connection': 'close'}
@@ -241,7 +263,7 @@ def _leaf_hash(pem):
 
 
 class PendingBackendTLS(BackendTLS):
-    """The only production backend, restricted to the retained signed-out proof."""
+    """Retained private TLS pair with a signed-out path before publication."""
     def __init__(self, envelope, credentials, config, profile_body, public_chain, check):
         hashes = {'operationId','installationId','pairId','markerSha256','pairSha256','profileSha256',
                   'publicLeafSha256','serverLeafSha256','clientLeafSha256','clientFileSha256',
@@ -257,6 +279,11 @@ class PendingBackendTLS(BackendTLS):
             fail()
         self._check = check
         self._validity = (envelope['notBeforeSec'],envelope['notAfterSec'])
+        ingress = loopback_ingress(config['origin'])
+        approved_bind = {LOCAL_INGRESS: LOCAL_BIND, TAILSCALE_INGRESS: TAILSCALE_BIND}.get(ingress)
+        self.local_publication = ('.'.join(envelope[key] for key in ('installationId', 'markerSha256', 'pairSha256'))
+                                  if approved_bind == config['bind'] and config['allow'] == '127.0.0.0/8'
+                                  and config['upstreamPort'] == LOCAL_UPSTREAM_PORT else None)
         self.verify()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -330,8 +357,15 @@ def _pending_backend(directory, profile_files, resources, config):
 
 def _upstream(config, backend, method, target, headers, request):
     pending = type(backend) is PendingBackendTLS
-    if backend is None or pending and not backend.permitted(method,target,headers,request):
+    if backend is None:
         return UNAVAILABLE
+    binding = None
+    if pending and not backend.permitted(method, target, headers, request):
+        binding = backend.local_publication
+        if binding is None:
+            return UNAVAILABLE
+        backend.verify()
+        headers = {**headers, LOCAL_EDGE_PUBLICATION: binding}
     # An authenticated return runs the full Host qualification. Other routes
     # keep their short timeout, and the Gateway serializes return dispatch.
     returning = (target == API + '/' + RETURN and 'X-Orbis-Sentinel-Csrf' in headers
@@ -352,7 +386,8 @@ def _upstream(config, backend, method, target, headers, request):
         line, rows, first = _head(peer, expires, MAX_RESPONSE)
         match = REPLY_LINE.fullmatch(line)
         observed, cookies = _headers(rows, cookies=True)
-        if (match is None or any(name in observed for name in ('location', 'transfer-encoding', 'content-encoding',
+        if (observed.pop(LOCAL_EDGE_PUBLICATION.lower(), None) != binding
+                or match is None or any(name in observed for name in ('location', 'transfer-encoding', 'content-encoding',
                                                                'upgrade', 'refresh', 'trailer'))):
             fail()
         status = int(match[1])
@@ -361,7 +396,7 @@ def _upstream(config, backend, method, target, headers, request):
                 or any(observed.get(name.lower()) != value for name, value in SECURITY_HEADERS.items())):
             fail()
         body = _body(peer, first, observed.get('content-length', ''), expires, MAX_RESPONSE)
-        accepted = backend.response_cookies(target,cookies) if pending else _response_cookies(cookies)
+        accepted = backend.response_cookies(target, cookies) if pending and binding is None else _response_cookies(cookies)
         return status, expected, accepted, body
 
 

@@ -957,38 +957,44 @@ def _activation_lock(pins):
     return fd
 
 
+def _selected_copy(pins, operation, selection_directory, copy_sha256):
+    """Pin the installer selection and exact live Host copy without publication."""
+    _hash(operation)
+    _hash(copy_sha256)
+    if not selection_directory.is_absolute():
+        fail()
+    pins.directory(selection_directory, 0o700)
+    copies = selection_directory / 'host-copy-custody'
+    pins.directory(copies, 0o700)
+    paths = {name: selection_directory / name for name in _CUSTODY_FILES}
+    paths['copy-custody.json'] = copies / f'host-copy-{copy_sha256}.json'
+    bodies = {name: pins.file(paths[name], maximum, 0o600) for name, maximum in _CUSTODY_FILES.items()}
+    copy_custody = _json(bodies['copy-custody.json'])
+    _exact(copy_custody, _HOST_COPY_FIELDS)
+    claim = copy_custody['selection']
+    _exact(claim, ('directory', 'selectionSha256', 'executionSha256', 'mode', 'installer', 'coreSha256'))
+    if claim['directory'] != str(selection_directory):
+        fail()
+    proofs = {key: pins.file(selection_directory / name, _PROOF_LIMITS[key], 0o600)
+              for key, name in _SELECTION_PROOFS.items()}
+    plan = {'schema': PLAN_CUSTODY, 'operationId': operation, 'mode': claim['mode'],
+            'installer': claim['installer'], 'core': _json(proofs['core']), 'root': copy_custody['root'],
+            'context': copy_custody['context'], 'copyCustodySha256': copy_sha256}
+    _check_plan(plan, operation)
+    _, files = _check_proofs(plan, proofs, selected=True)
+    copied = _installed_copy(pins, plan)
+    _check_copy(copied, files)
+    _check_custody(plan, bodies, copied, proofs, files)
+    return plan, bodies, copied
+
+
 def review_copy(operation, selection_directory, copy_sha256):
     """Stage the exact plan for independent Root review and later verification."""
     _root()
-    _hash(operation)
-    _hash(copy_sha256)
     with contextlib.closing(_Pins()) as pins:
         _activation_lock(pins)
         _producer(pins)
-        if not selection_directory.is_absolute():
-            fail()
-        pins.directory(selection_directory, 0o700)
-        copies = selection_directory / 'host-copy-custody'
-        pins.directory(copies, 0o700)
-        paths = {name: selection_directory / name for name in _CUSTODY_FILES}
-        paths['copy-custody.json'] = copies / f'host-copy-{copy_sha256}.json'
-        bodies = {name: pins.file(paths[name], maximum, 0o600) for name, maximum in _CUSTODY_FILES.items()}
-        copy_custody = _json(bodies['copy-custody.json'])
-        _exact(copy_custody, _HOST_COPY_FIELDS)
-        claim = copy_custody['selection']
-        _exact(claim, ('directory', 'selectionSha256', 'executionSha256', 'mode', 'installer', 'coreSha256'))
-        if claim['directory'] != str(selection_directory):
-            fail()
-        proofs = {key: pins.file(selection_directory / name, _PROOF_LIMITS[key], 0o600)
-                  for key, name in _SELECTION_PROOFS.items()}
-        plan = {'schema': PLAN_CUSTODY, 'operationId': operation, 'mode': claim['mode'],
-                'installer': claim['installer'], 'core': _json(proofs['core']), 'root': copy_custody['root'],
-                'context': copy_custody['context'], 'copyCustodySha256': copy_sha256}
-        _check_plan(plan, operation)
-        _, files = _check_proofs(plan, proofs, selected=True)
-        copied = _installed_copy(pins, plan)
-        _check_copy(copied, files)
-        _check_custody(plan, bodies, copied, proofs, files)
+        plan, bodies, _ = _selected_copy(pins, operation, selection_directory, copy_sha256)
         state_fd = pins.directory(STATE, 0o700)
         try:
             os.mkdir(OPERATIONS.name, 0o700, dir_fd=state_fd)

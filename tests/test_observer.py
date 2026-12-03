@@ -40,7 +40,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_all_phases_and_no_job_are_observations_only(self):
         self.assertEqual(validate_progress({"version": 1, "job": None}), {"version": 1, "job": None})
-        for phase in (None, "downloading", "installing", "restarting", "verifying", "recovering"):
+        for phase in (None, "preparing", "downloading", "updating-sentinel", "updating-host",
+                      "installing", "restarting", "starting", "verifying", "recovering"):
             self.assertEqual(validate_progress(progress(phase)), progress(phase))
 
     def test_exact_public_schema_and_numeric_bounds(self):
@@ -88,6 +89,7 @@ class ClientTests(unittest.TestCase):
         self.listener.settimeout(0.1)
         self.stop = threading.Event()
         self.calls = []
+        self.response_status = lambda route: b"200 OK"
         self.respond = self.default_response
         self.client = ObserverClient("/run/orbis-observer/progress.sock")
         self.client.path = "s"
@@ -130,12 +132,31 @@ class ClientTests(unittest.TestCase):
                     self.calls.append(route)
                     value = self.respond(route)
                     body = value if type(value) is bytes else json.dumps(value).encode()
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+                    conn.sendall(b"HTTP/1.1 " + self.response_status(route) + b"\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
                 except (OSError, ValueError): pass
 
     def test_capability_then_progress_only(self):
         self.assertEqual(self.client.read(), progress())
-        self.assertEqual(self.calls, ["/v1/capability", "/v1/core-operation/progress"])
+        self.assertEqual(self.calls, ["/v1/capability", "/v2/core-operation/progress"])
+
+    def test_precise_phase_falls_back_only_to_an_explicitly_unsupported_legacy_route(self):
+        extended = "/v2/core-operation/progress"
+        self.respond = lambda route: progress("starting") if route == extended else self.default_response(route)
+        self.assertEqual(self.client.read(), progress("starting"))
+
+        self.calls.clear()
+        self.respond = lambda route: b'{"error":"Unavailable"}' if route == extended else self.default_response(route)
+        self.response_status = lambda route: b"400 Bad Request" if route == extended else b"200 OK"
+        self.assertEqual(self.client.read(), progress())
+        self.assertEqual(self.calls, ["/v1/capability", extended, "/v1/core-operation/progress"])
+
+        for status, body in ((b"503 Service Unavailable", b'{"error":"Unavailable"}'), (b"200 OK", None)):
+            self.calls.clear()
+            self.response_status = lambda route: status if route == extended else b"200 OK"
+            self.respond = lambda route: body if route == extended else self.default_response(route)
+            with self.assertRaises(ValueError):
+                self.client.read()
+            self.assertEqual(self.calls, ["/v1/capability", extended])
 
     def test_capture_negotiates_separately_and_cannot_cross_points(self):
         capability = {"schema": "orbis.sentinel-observer.capture.v1", "protocolVersion": 1, "kind": "core-capture-progress"}

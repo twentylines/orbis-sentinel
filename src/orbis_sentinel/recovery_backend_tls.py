@@ -12,6 +12,7 @@ import time
 
 from . import host_source_publication as publisher
 from .bootstrap_source import PrivateDirectory, PrivateFile, decode, digest, encoded, fail, hash_value
+from .recovery_https_edge import LOCAL_INGRESS, TAILSCALE_INGRESS, loopback_ingress
 from .writer_journal import mount_id
 
 LISTENER_ROOT = Path('/etc/orbis-sentinel/recovery-backend')
@@ -27,6 +28,9 @@ MAX_KEY = 16384
 LISTENER_FILES = {'server.pem', 'server-key.pem', 'ca.pem', MANIFEST}
 AUTHORITY_FILES = {'ca.pem', 'ca-key.pem', 'client.pem', 'client-key.pem', 'client.cnf', 'server.cnf',
                    'authority.json', MANIFEST}
+ORIGIN_REQUEST = 'orbis.recovery-origin-request.v1'
+ORIGIN_LOCAL_REQUEST = 'orbis.recovery-origin-request.v2'
+ORIGIN_TAILSCALE_REQUEST = 'orbis.recovery-origin-request.v3'
 
 
 def _document(body):
@@ -37,18 +41,26 @@ def _document(body):
 
 
 @contextmanager
-def retained_origin(namespace, admission, product, source, operation, receipt_sha):
+def retained_origin(namespace, admission, product, source, operation, receipt_sha, *, verify_package):
     """Reopen exact Orbis 2A terminal under the already-held B/D1 Host scope."""
+    from .recovery_https_install import LOCAL_BIND, LOCAL_UPSTREAM_PORT, held_public_edge, verify_listener_route
+    from .recovery_tailscale import FALLBACK_LOOPBACK
     from .recovery_worker_provision import _subdirectory
 
     if not hash_value(operation) or not hash_value(receipt_sha):
         fail()
     with (ExitStack() as resources, _subdirectory(namespace, product.ORIGIN_OPERATIONS) as operations,
           _subdirectory(operations, operation) as folder, closing(publisher._Pins()) as pins):
-        held = []
+        held, absent = [], []
 
-        def take(name, *, directory=folder, maximum=65536):
-            handle = resources.enter_context(PrivateFile(directory, name, maximum))
+        def take(name, *, directory=folder, maximum=65536, optional=False):
+            try:
+                handle = resources.enter_context(PrivateFile(directory, name, maximum))
+            except FileNotFoundError:
+                if not optional:
+                    raise
+                absent.append(directory.path / name)
+                return None
             if mount_id(handle.fd) != mount_id(directory.fd):
                 fail()
             held.append(handle)
@@ -63,8 +75,8 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
         ready = _document(take('v1-ready.json'))
         ingress_body = take('ingress-receipt.json')
         ingress = _document(ingress_body)
-        prior = take('prior-history.json')
-        prior_config = take('prior-admission.json')
+        prior = take('prior-history.json', optional=True)
+        prior_config = take('prior-admission.json', optional=True)
         prior_env = take('prior-environment.json', maximum=product.MAXIMUM)
         binding = {'operationId': operation, 'installationId': source['scope']['installationId'],
                    'reviewSha256': digest(review_body), 'approvalSha256': digest(approval_body)}
@@ -73,6 +85,41 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
         scope = source['scope']
         origin = scope['origin']
         expected_request = admission.request('unmanaged', origin, unmanaged_adoption=True)
+        mode = loopback_ingress(origin)
+        schema = {None: ORIGIN_REQUEST, LOCAL_INGRESS: ORIGIN_LOCAL_REQUEST, TAILSCALE_INGRESS: ORIGIN_TAILSCALE_REQUEST}[mode]
+        if request.get('schema') != schema:
+            fail()
+        if prior is None and prior_config is None:
+            valid_prior = (mode is not None and review['oldOrigin'] is None and review['oldHistorySha256'] is None
+                           and review['oldAdmissionSha256'] is None and review['priorJournal'] is None
+                           and review['priorOriginFields'] == {'dotenv': False, 'container': False}
+                           and type(plan['previousGeneration']) is int and plan['previousGeneration'] == 0
+                           and plan['previousHistorySha256'] is None and plan['previousConfigSha256'] is None
+                           and plan['journal'] is None)
+        elif prior is not None and prior_config is not None:
+            prior_history = decode(prior)
+            valid_prior = (plan['previousGeneration'] == prior_history['generation']
+                           and prior_history['managedEver'] is False and prior_history['installationId'] == scope['installationId']
+                           and plan['previousHistorySha256'] == review['oldHistorySha256'] == digest(prior)
+                           and plan['previousConfigSha256'] == review['oldAdmissionSha256'] == digest(prior_config)
+                           and prior_history['configSha256'] == digest(prior_config))
+        else:
+            valid_prior = False
+        if mode is not None:
+            fields = {'schema', 'operationId', 'root', 'context', 'daemon', 'installationId', 'origin', 'address', 'edge'}
+            edge = review['edge']
+            address, tls = ((LOCAL_BIND, 'retained-loopback.v4') if mode == LOCAL_INGRESS else
+                            (FALLBACK_LOOPBACK, 'retained-tailscale.v3'))
+            expected_ingress = {'mode': mode, 'address': address}
+            if (set(request) != fields or request['address'] != address
+                    or request['edge'] != {key: edge[key] for key in ('generation', 'receiptSha256')}
+                    or set(edge) != {'generation', 'receiptSha256', 'profileSha256', 'certificateSha256'}
+                    or not all(hash_value(value) for value in edge.values())
+                    or review['ingress'] != expected_ingress or 'guardSha256' not in review
+                    or review['guardSha256'] is not None or review['dashboardHosts'] != []
+                    or ingress != {'schema': product.ORIGIN_INGRESS, **binding, 'guardSha256': None, 'ingress': expected_ingress,
+                                   'edge': edge, 'evidence': {'tls': tls}}):
+                fail()
         if (digest(complete_body) != receipt_sha or complete.get('schema') != product.ORIGIN_COMPLETE
                 or any(complete.get(key) != value for key, value in {**binding,'main':main,'origin':origin}.items())
                 or (source_main.get('storageRestartPolicy') not in ('','no'))
@@ -88,11 +135,7 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
                 or plan['schema'] != product.SCHEMA or plan['request'] != expected_request or plan['managedEver'] is not False
                 or plan['dependencies']['main'] != main or plan['dependencies']['installationId'] != scope['installationId']
                 or plan['dependencies']['sentinel'] != source['runtime']
-                or plan['previousGeneration'] != decode(prior)['generation']
-                or decode(prior)['managedEver'] is not False or decode(prior)['installationId'] != scope['installationId']
-                or digest(prior) != plan['previousHistorySha256'] or digest(prior) != review['oldHistorySha256']
-                or digest(prior_config) != plan['previousConfigSha256'] or digest(prior_config) != review['oldAdmissionSha256']
-                or decode(prior)['configSha256'] != digest(prior_config) or digest(prior_env) != review['oldEnvironmentSha256']
+                or not valid_prior or digest(prior_env) != review['oldEnvironmentSha256']
                 or ready != {'schema':product.ORIGIN_READY, **binding, 'main':main, 'origin':origin,
                             'planSha256':digest(plan_body), 'envSha256':review['newEnvironmentSha256']}
                 or ingress.get('schema') != product.ORIGIN_INGRESS or ingress['ingress'] != review['ingress']
@@ -135,6 +178,13 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
         observations = product.OriginObservations(admission.service)
         actor = product.OriginTransition(admission, observations)
         pinned_edge = review['edge']
+        public = None
+        if mode is not None:
+            public = resources.enter_context(held_public_edge(pinned_edge, scope['installationId'], verify_package))
+            if (verify_listener_route(public.request, origin, LOCAL_UPSTREAM_PORT) != mode
+                    or public.package['binding']['packageSha256'] != source['runtime']['artifactSha256']):
+                fail()
+            public.probe()
         prepared_main = None
         if os.path.lexists(folder.path/'candidate.json'):
             prepared_main = _document(take('candidate.json'))
@@ -153,7 +203,9 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
             pins.verify()
             for handle in held:
                 handle.verify()
-            if any(name.endswith('.pending') for name in os.listdir(folder.fd)):
+            if public is not None:
+                public.verify()
+            if any(os.path.lexists(path) for path in absent) or any(name.endswith('.pending') for name in os.listdir(folder.fd)):
                 fail()
             actor._stopped(folder.fd, request, review, binding)
             raw = observations.named('runtipi')
@@ -163,8 +215,11 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
                 fail()
 
         check()
-        yield {'operationId':operation,'receiptSha256':receipt_sha, 'ingressSha256':digest(ingress_body),
-               'publicEdge':pinned_edge}, check
+        retained = {'operationId':operation,'receiptSha256':receipt_sha, 'ingressSha256':digest(ingress_body),
+                    'publicEdge':pinned_edge}
+        if mode is not None:
+            retained['ingressMode'] = mode
+        yield retained, check
         check()
 
 

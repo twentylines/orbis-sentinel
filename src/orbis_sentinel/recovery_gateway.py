@@ -22,6 +22,7 @@ BASE = '/sentinel/recovery'
 API = BASE + '/api/v1'
 ASSETS = '/sentinel/recovery-assets/'
 BACKEND_HANDSHAKE_TIMEOUT = 3
+LOCAL_EDGE_PUBLICATION = 'X-Orbis-Sentinel-Local-Edge'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 _ROOT = Path(__file__).resolve().parents[2] / 'web'
 _ASSETS = {'recovery.css': 'text/css; charset=utf-8', 'recovery.js': 'text/javascript; charset=utf-8'}
@@ -359,6 +360,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         names = [name.lower() for name in self.headers.keys()]
         length = self.headers.get('Content-Length', '0')
+        approved_edge = None
         if (self.request_version not in ('HTTP/1.0', 'HTTP/1.1') or len(names) > 32 or len(set(names)) != len(names)
                 or sum(len(k) + len(v) for k, v in self.headers.items()) > 16384
                 or any(name in self.headers for name in ('Transfer-Encoding', 'Content-Encoding', 'Expect'))
@@ -370,7 +372,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if len(body) != int(length):
                 return
             self._reading_deadline.cancel()
-            reply = self.server.application.handle(self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body)
+            headers = {key.lower(): value for key, value in self.headers.items()}
+            binding = headers.pop(LOCAL_EDGE_PUBLICATION.lower(), None)
+            if binding is None:
+                reply = self.server.application.handle(self.command, self.path, headers, body)
+            else:
+                try:
+                    self.server.check_local_edge_publication(binding)
+                except (OSError, ValueError, RuntimeError):
+                    reply = _json(503, {'error': 'Recovery is temporarily unavailable. Try again shortly.'})
+                else:
+                    approved_edge = binding
+                    reply = self.server.application.handle(self.command, self.path, headers, body)
         self.send_response(reply.status)
         for name, value in [('Content-Type', reply.content_type), ('Content-Length', str(len(reply.body))), ('Cache-Control', 'no-store'),
                             ('Content-Security-Policy', CSP), ('X-Content-Type-Options', 'nosniff'), ('Referrer-Policy', 'no-referrer'),
@@ -378,6 +391,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         for cookie in reply.cookies:
             self.send_header('Set-Cookie', cookie)
+        if approved_edge is not None:
+            self.send_header(LOCAL_EDGE_PUBLICATION, approved_edge)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(reply.body)
@@ -410,6 +425,11 @@ class RecoveryHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._draining = threading.Event()
         self._slots = threading.BoundedSemaphore(8)
         super().__init__(address, _Handler)
+
+    def check_local_edge_publication(self, binding):
+        if self._backend is None or self._draining.is_set():
+            raise RecoverySessionError('Recovery transport is unavailable.')
+        self.application.sessions.check_local_edge_publication(self.application.origin, binding, self._backend)
 
     def process_request(self, request, address):
         if not self._slots.acquire(blocking=False):

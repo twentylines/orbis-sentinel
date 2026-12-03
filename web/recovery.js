@@ -35,8 +35,10 @@ export function progressView(value) {
   const job = value.progress?.job;
   if (value.progress?.version !== 1 || job === undefined) throw new Error('Invalid update progress');
   if (job === null) return { ...unavailable, phase: 'No update in progress', detail: 'No Orbis update operation is reported.', record: null };
-  const states = { queued: 'Queued', running: 'Updating', recovering: 'Recovering', complete: 'Complete', failed: 'Failed', interrupted: 'Interrupted' };
-  const phases = { downloading: 'Downloading', installing: 'Installing', restarting: 'Restarting Orbis', verifying: 'Verifying', recovering: 'Recovering' };
+  const states = { queued: 'Preparing update', running: 'Updating', recovering: 'Recovering', complete: 'Complete', failed: 'Failed', interrupted: 'Interrupted' };
+  const phases = { preparing: 'Preparing update', downloading: 'Downloading', 'updating-sentinel': 'Updating Sentinel',
+    'updating-host': 'Updating Orbis Host', installing: 'Installing', restarting: 'Restarting Orbis',
+    starting: 'Starting Orbis', verifying: 'Verifying Orbis', recovering: 'Recovering' };
   if (!Object.hasOwn(states, job.state) || typeof job.id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(job.id)
       || typeof job.targetTag !== 'string' || job.targetTag.length > 100 || !/^v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?$/.test(job.targetTag)
       || job.phase !== null && !Object.hasOwn(phases, job.phase)) throw new Error('Invalid update progress');
@@ -44,9 +46,9 @@ export function progressView(value) {
   let phase = ongoing ? phases[job.phase] || states[job.state] : states[job.state];
   let detail = job.state === 'complete' ? 'The update operation completed. Controller health is shown above.'
     : ['failed', 'interrupted'].includes(job.state) ? 'This update needs attention. Its recorded operation is shown below.'
-    : 'Sentinel will keep this progress visible while Orbis restarts.';
+    : 'Sentinel is following progress reported by Orbis Host.';
   let percent = job.state === 'complete' ? 100 : null;
-  if (ongoing && job.download && ['downloading', 'installing'].includes(job.phase)) {
+  if (ongoing && job.download && (job.phase === 'downloading' || job.phase === 'installing' && job.download.phase === 'extracting')) {
     const d = job.download;
     if (!Number.isSafeInteger(d.currentBytes) || d.currentBytes < 0 || d.totalBytes !== null && (!Number.isSafeInteger(d.totalBytes) || d.totalBytes < d.currentBytes))
       throw new Error('Invalid download progress');

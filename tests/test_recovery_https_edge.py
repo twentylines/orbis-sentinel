@@ -14,12 +14,15 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.parse import urlsplit
 
 from orbis_sentinel import recovery_gateway, recovery_https_edge as edge, recovery_listener_install as listener
 from orbis_sentinel import bootstrap_control, recovery_backend_tls, recovery_config, recovery_control, recovery_runtime, recovery_sessions
 from orbis_sentinel.bootstrap_source import decode, digest, encoded
+from orbis_sentinel.recovery_https_install import EdgeAttachment
 import test_recovery_backend_tls as pair_fixture
 from orbis_sentinel.status import ComponentStatus, build_status
 
@@ -85,7 +88,7 @@ class RecoveryEdgeTests(unittest.TestCase):
 
     def start_edge(self, *, admit=True):
         config = edge.profile(encoded(self.config))
-        context = edge.server_context(str(self.chain), str(self.key), HOST)
+        context = edge.server_context(str(self.chain), str(self.key), urlsplit(self.origin).hostname)
         self.server = edge.EdgeServer(self.sock, config=config, context=context, backend=self.backend if admit else None)
         thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.03))
         thread.start()
@@ -140,13 +143,14 @@ class RecoveryEdgeTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     @contextmanager
-    def connect(self, *, origin_host=HOST, context=None):
-        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as client:
-            with (context or self.context).wrap_socket(client, server_hostname=origin_host) as peer:
+    def connect(self, *, origin_host=None, context=None):
+        with socket.create_connection((self.config['bind'], self.port), timeout=3) as client:
+            name = origin_host if origin_host is not None else urlsplit(self.origin).hostname
+            with (context or self.context).wrap_socket(client, server_hostname=name) as peer:
                 yield peer
 
     def request(self, route, *, method='GET', body=None, headers=(), cookies=True, request_line=None):
-        host = f'{HOST}:{self.port}'
+        host = urlsplit(self.origin).netloc
         pairs = [('Host', host), ('Connection', 'close')]
         if cookies and self.cookies:
             pairs.append(('Cookie', '; '.join(f'{key}={value}' for key, value in self.cookies.items())))
@@ -347,10 +351,17 @@ class RecoveryEdgeTests(unittest.TestCase):
         self.assertNotIn(b'credential-canary', received[0])
         self.assertNotIn(b'Cookie:', received[0])
 
-    def start_pending_owner(self):
+    def prepare_pending_pair(self, owner=None):
         fixture = pair_fixture.Pairs()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        if owner is not None:
+            fixture.recovery = owner.root
+            fixture.config = owner.root / 'config.json'
+            fixture.patch(listener, 'RECOVERY_CONFIG', fixture.config)
+            fixture.config_body['directory'] = str(owner.root)
+            fixture.plan['scope']['installationId'] = owner.installation
+            fixture.marker_body['installationId'] = owner.installation
         fixture.config_body.update(origin=self.origin,listenPort=self.upstream)
         fixture.marker_body.update(origin=self.origin,configSha256=digest(encoded(fixture.config_body)))
         fixture.plan['scope']['origin'] = self.origin
@@ -385,7 +396,10 @@ class RecoveryEdgeTests(unittest.TestCase):
             base.append(held)
         self.backend = edge._pending_backend(descriptor,base,resources,self.config)
         self.assertIs(type(self.backend),edge.PendingBackendTLS)
+        return fixture, setup, credentials
 
+    def start_pending_owner(self):
+        fixture, setup, credentials = self.prepare_pending_pair()
         stop, ready, errors = threading.Event(), threading.Event(), []
         self.start_patch(mock.patch.object(bootstrap_control,'_OWNER_UID',os.getuid()))
         self.start_patch(mock.patch.object(recovery_control,'_OWNER_UID',os.getuid()))
@@ -408,6 +422,105 @@ class RecoveryEdgeTests(unittest.TestCase):
         self.assertTrue(ready.wait(4))
         self.assertEqual(errors,[])
         return fixture,setup,credentials
+
+    def test_local_pair_requires_publication_and_signs_in_with_emergency_key_over_both_tls_legs(self):
+        self.check_published_emergency_sign_in(edge.LOCAL_ORIGIN, edge.LOCAL_BIND)
+
+    def test_tailnet_pair_requires_publication_and_signs_in_with_emergency_key_over_both_tls_legs(self):
+        self.check_published_emergency_sign_in('https://recovery.example.ts.net:9443', edge.TAILSCALE_BIND)
+
+    def check_published_emergency_sign_in(self, origin, bind):
+        from test_bootstrap_publication import PairedPublicationTests
+
+        self.origin = origin
+        self.port, self.upstream = urlsplit(self.origin).port, edge.LOCAL_UPSTREAM_PORT
+        self.config.update(origin=self.origin, bind=bind, upstreamPort=self.upstream)
+        self.sock.close()
+        self.sock = FixtureListener()
+        self.addCleanup(self.sock.close)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind((bind, self.port))
+        except OSError as error:
+            if error.errno in (errno.EADDRINUSE, errno.EADDRNOTAVAIL):
+                self.skipTest('The fixed recovery HTTPS socket is unavailable')
+            raise
+        self.sock.listen(16)
+        self.chain, self.key = self.certificate('loopback', urlsplit(origin).hostname)
+        self.context = ssl.create_default_context(cafile=str(self.chain))
+        valid_key = 'orbis-recovery-' + 'C' * 42 + 'A'
+        publication = PairedPublicationTests('runTest')
+        publication.key_digest = recovery_sessions._recovery_key_digest(valid_key)
+        self.addCleanup(publication.doCleanups)
+        publication.prepare_fixture(origin=self.origin, binding_factory=lambda owner: self.prepare_pending_pair(owner)[1])
+        owner = publication.fixture
+        owner.token_patch.stop()
+        application = recovery_gateway.RecoveryApplication(origin=self.origin, sessions=owner.store,
+            verify=publication.unexpected_worker, status=lambda: build_status(
+                ComponentStatus(None, None, 'unavailable'), ComponentStatus('0.1.0', None, 'healthy')))
+        try:
+            worker = recovery_gateway.RecoveryHTTPServer((edge.LOCAL_BIND, self.upstream), application,
+                backend=publication.binding.backend)
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                self.skipTest('Local recovery worker port is occupied')
+            raise
+        thread = threading.Thread(target=lambda: worker.serve_forever(poll_interval=.03))
+        thread.start()
+
+        def stop_worker():
+            worker.shutdown()
+            thread.join(5)
+            worker.server_close()
+            self.assertFalse(thread.is_alive())
+
+        self.addCleanup(stop_worker)
+        self.start_edge()
+        api, page = recovery_gateway.API, recovery_gateway.BASE + '/'
+        attachment = object.__new__(EdgeAttachment)
+        attachment.public = SimpleNamespace(
+            request={'profile': self.config},
+            facts={'certificateSha256': digest(ssl.PEM_cert_to_DER_cert(self.chain.read_text()))},
+            context=lambda: self.context,
+            verify=lambda: None,
+        )
+
+        def challenge():
+            return self.request(api + '/challenge', method='POST', body={'method': 'recovery-key'})
+
+        def login(key, nonce):
+            return self.request(api + '/login', method='POST',
+                body={'challenge': nonce, 'credentials': {'method': 'recovery-key', 'recoveryKey': key}})
+
+        self.assertEqual(self.request(page)[0], 200)
+        self.assertEqual(challenge()[0], 503)
+        with self.assertRaises(ValueError):
+            attachment.prove_owner()
+        self.assertEqual(self.request(page, headers=((recovery_gateway.LOCAL_EDGE_PUBLICATION, 'forged'),))[0], 400)
+        publication.retire(publication.root('ready'))
+        self.assertEqual(challenge()[0], 503)
+        publication.root('publish')
+        attachment.prove_owner()
+        code, _, body = challenge()
+        self.assertEqual(code, 200)
+        self.assertEqual(login('orbis-recovery-' + 'D' * 42 + 'A', decode(body)['challenge'])[0], 401)
+        code, _, body = challenge()
+        self.assertEqual(code, 200)
+        code, response_headers, body = login(valid_key, decode(body)['challenge'])
+        self.assertEqual((code, decode(body)), (200, {'authenticated': True}))
+        self.assertFalse(any(name.lower() == recovery_gateway.LOCAL_EDGE_PUBLICATION.lower() for name, _ in response_headers))
+        self.assertEqual(self.request(api + '/status')[0], 200)
+        self.assertEqual(self.request(api + '/active', method='POST', body={})[0], 401)
+        csrf = ('X-Orbis-Sentinel-Csrf', self.cookies[edge.COOKIE_NAMES[2]])
+        self.assertEqual(self.request(api + '/active', method='POST', body={}, headers=(csrf,))[0], 200)
+        self.assertEqual(self.request(api + '/logout', method='POST', body={}, headers=(csrf,))[0], 200)
+        self.assertEqual(self.request(api + '/status')[0], 401)
+        publication.proof_file.unlink()
+        self.assertEqual(challenge()[0], 503)
+        with self.assertRaises(ValueError):
+            attachment.prove_owner()
+        self.assertEqual(self.request(page)[0], 200)
+        publication.unexpected_worker.assert_not_called()
 
     def test_production_pending_mtls_routes_and_exact_peer_before_http(self):
         fixture,setup,credentials = self.start_pending_owner()

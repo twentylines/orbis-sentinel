@@ -50,6 +50,20 @@ The units in `packaging/systemd` run the local service as an unprivileged dynami
 
 Keep the existing Orbis host service enabled. These units provide status and telemetry only; they do not enroll Orbis, expose a browser interface or grant privileged recovery access.
 
+### Tailscale recovery certificates
+
+A compatible Orbis installer can prepare the first Tailscale recovery HTTPS review from `/etc/orbis-sentinel/recovery-tailscale-https/provisioning.json`. This Root-owned directory uses mode `0700` and the provisioning document uses mode `0600`. The document uses schema `orbis.sentinel-recovery-tailscale-https-provisioning.v1` and contains the exact HTTPS `origin`, `tailnet`, `nodeId`, `tag`, and private `relayPort` for the dedicated node. The origin includes its port and uses the node's fully qualified MagicDNS name. Sentinel checks the verified installer selection, the live Dashboard listeners and the native recovery node before staging the review. Existing recovery endpoints are preserved.
+
+A protected recovery HTTPS v3 request can set `nativeCertificate` to `true` to obtain a certificate from the dedicated recovery node. The node must already be enrolled, have Tailscale HTTPS certificates enabled, and have the reviewed private TCP mapping. Its tag, node ID, tailnet and hostname must match the request. The review uses the dedicated host socket and stores the exact certificate and key in the private operation directory. Leave the manual `import-chain.pem` and `import-key.pem` inputs absent when using this option.
+
+Run the installed Sentinel's `--review-recovery-https OPERATION_ID` command to prepare the operation. Activation requires the matching Root approval. After the first activation, rerun the guided Orbis installer to prepare the matching recovery worker review. The worker checks the dedicated loopback listener with the approved hostname and certificate, independent of Tailscale and app DNS. The relay separately verifies the active administrator-only tailnet policy before enabling remote recovery.
+
+For a reviewed renewal, use a new operation referencing the selected certificate receipt. The relay can follow the approved successor on the same route using its existing policy review. A backend attachment using the atomic credential selector keeps its existing recovery owner and emergency key. Sentinel verifies the new certificate against that owner before completing the renewal. If the restart response is lost, rerun the same approved operation to recover its result. Legacy attachments that load a fixed credential require coordinated migration.
+
+Enabling persistent recovery for a dedicated native node also installs the Sentinel renewal timer. The daily check renews a published attachment when its certificate has 30 days or less remaining. It uses the same reviewed node and route and waits if the provider still offers the installed leaf. An interrupted rotation resumes from protected state on the next invocation. After a confirmed rollback, a later UTC day can retry the same eligible certificate. The installed Root command `--renew-tailscale-recovery-https` runs the same check on demand.
+
+An approved recovery route and renewal timer use their retained signed Sentinel package during telemetry collector upgrades. Preserve the release directory named in the recovery units and the corresponding protected activation records. Run on-demand renewal with the launcher named in the installed renewal service. Changing the package that owns recovery requires a separate review of the recovery worker and transport.
+
 ### Optional host progress bridge
 
 The observer profile is separate from the base service. It requires a compatible Orbis host helper advertising `sentinel-observer.v1` on its existing private capability endpoint. Upgrade and verify that helper before enabling the profile; older helpers keep their existing upgrade path.

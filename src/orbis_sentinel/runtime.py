@@ -1,7 +1,7 @@
 """Read-only local service entry point; privileged operations are separate."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 import signal
 import socket
@@ -43,18 +43,27 @@ _HOST_ACTIVATION_ACTIONS = ('prepare-activation', 'arm-activation', 'collect-act
 
 
 @contextmanager
-def _held_recovery_writer(name):
+def _held_recovery_writer(name, *, retained_transport=False):
     from contextlib import closing
     from types import ModuleType
     from . import host_source_publication as publication
     from .collector_execution import _root
     if name not in ('bootstrap_host_transition', 'recovery_worker_provision', 'recovery_listener_install',
-                    'recovery_https_install'):
+                    'recovery_https_install', 'recovery_tailscale', 'recovery_tailscale_install',
+                    'recovery_tailscale_boot'):
         publication.fail()
     _root()
     with closing(publication._Pins()) as pins:
-        publication._activation_lock(pins)
-        evidence = publication._producer(pins)
+        evidence = None
+        if retained_transport:
+            if name not in ('recovery_tailscale', 'recovery_tailscale_boot', 'recovery_https_install'):
+                publication.fail()
+            from .recovery_https_install import retained_transport_runtime
+            evidence = retained_transport_runtime(pins, renewal=name == 'recovery_https_install')
+        retained = evidence
+        if evidence is None:
+            publication._activation_lock(pins)
+            evidence = publication._producer(pins)
         installed = evidence['installation']
         member = f'src/orbis_sentinel/{name}.py'
         entry = installed['files'].get(member)
@@ -68,6 +77,8 @@ def _held_recovery_writer(name):
         module = ModuleType(f'orbis_sentinel._held_{name}')
         module.__package__, module.__file__ = 'orbis_sentinel', str(path)
         exec(compile(body, str(path), 'exec', dont_inherit=True), module.__dict__)
+        if retained is not None and name == 'recovery_https_install':
+            module.RENEWAL_RUNTIME = retained
         pins.verify()
         yield module, pins.verify
         pins.verify()
@@ -111,15 +122,87 @@ def _run_listener_install(action, operation, publication_sha, worker_sha, port, 
         return 1
 
 
-def _run_https_install(action, operation, review, approval):
+def _run_https_install(action, operation, review, approval, *, selection=None, copy_sha=None):
     import json
     try:
-        with _held_recovery_writer('recovery_https_install') as (module, verify):
-            result = module.run(action, operation, review, approval, verify_package=verify)
+        loader = (_held_recovery_writer('recovery_https_install', retained_transport=True) if action == 'renew-tailscale'
+                  else _held_recovery_writer('recovery_https_install'))
+        with loader as (module, verify):
+            if action == 'prepare-online':
+                result = module.run_online(operation, selection, copy_sha, verify_package=verify)
+            elif action == 'prepare-local':
+                result = module.run_local(selection, copy_sha, verify_package=verify)
+            elif action == 'prepare-tailscale':
+                result = module.run_tailscale(operation, selection, copy_sha, verify_package=verify)
+            else:
+                result = module.run(action, operation, review, approval, verify_package=verify)
+        print(json.dumps(result))
+        return int(action == 'renew-tailscale' and result['phase'].startswith('https-rotation-rolled-back'))
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, subprocess.SubprocessError, KeyboardInterrupt):
+        if action == 'renew-tailscale':
+            print('Tailscale recovery certificate renewal needs attention. Check the dedicated node connection, device key and HTTPS settings.', file=sys.stderr)
+        else:
+            print('Recovery HTTPS setup needs reconciliation. Preserve its protected operation.', file=sys.stderr)
+        return 1
+
+
+def _verify_recovery_tailscale(inputs):
+    from http.client import HTTPException
+    import json
+    try:
+        with _held_recovery_writer('recovery_tailscale') as (module, verify):
+            result = module.run(inputs, verify_package=verify)
         print(json.dumps(result))
         return 0
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, subprocess.SubprocessError, KeyboardInterrupt):
-        print('Recovery HTTPS setup needs reconciliation. Preserve its protected operation.', file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, HTTPException,
+            subprocess.SubprocessError, KeyboardInterrupt):
+        print('Tailscale recovery policy and transport could not be verified.', file=sys.stderr)
+        return 1
+
+
+def _relay_recovery_tailscale(inputs):
+    from http.client import HTTPException
+    try:
+        with ExitStack() as resources:
+            with _held_recovery_writer('recovery_tailscale', retained_transport=True) as (module, verify):
+                connection = resources.enter_context(module.inherited_connection())
+                port = module.admit(inputs, connection, verify_package=verify)
+            module.relay(connection, port)
+        return 0
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, HTTPException,
+            subprocess.SubprocessError, KeyboardInterrupt):
+        return 1
+
+
+def _apply_recovery_tailscale_relay():
+    from http.client import HTTPException
+    import json
+    try:
+        with _held_recovery_writer('recovery_tailscale_install') as (module, verify):
+            result = module.run(verify_package=verify)
+        print(json.dumps(result))
+        return int(result['phase'] != 'relay-socket-active')
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, HTTPException,
+            subprocess.SubprocessError, KeyboardInterrupt):
+        print('Tailscale recovery relay needs reconciliation. Check the protected plan and unit ownership.',
+              file=sys.stderr)
+        return 1
+
+
+def _run_recovery_tailscale_boot(action):
+    from http.client import HTTPException
+    import json
+    try:
+        loader = (_held_recovery_writer('recovery_tailscale_boot', retained_transport=True) if action == 'revalidate'
+                  else _held_recovery_writer('recovery_tailscale_boot'))
+        with loader as (module, verify):
+            result = module.run(action, verify_package=verify)
+        print(json.dumps(result))
+        return int(result['phase'] not in ('relay-boot-not-requested', 'relay-boot-enabled', 'relay-boot-active'))
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, HTTPException,
+            subprocess.SubprocessError, KeyboardInterrupt):
+        print('Tailscale recovery boot needs reconciliation. Check the approved boot plan and unit ownership.',
+              file=sys.stderr)
         return 1
 
 
@@ -148,9 +231,25 @@ def main(argv=None):
     source.add_argument("--apply-recovery-listener", metavar="PUBLISHER_OPERATION_ID")
     source.add_argument("--listener-https-probe", action="store_true", help=argparse.SUPPRESS)
     source.add_argument("--recovery-https-edge", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--verify-recovery-tailscale", metavar="PRIVATE_DIRECTORY",
+                        help="verify the selected recovery TLS transport and active Tailscale policy")
+    source.add_argument("--relay-recovery-tailscale", metavar="PRIVATE_DIRECTORY", help=argparse.SUPPRESS)
+    source.add_argument("--apply-recovery-tailscale-relay", action="store_true",
+                        help="start the approved Tailscale relay after current policy verification")
+    source.add_argument("--enable-recovery-tailscale-boot", action="store_true",
+                        help="enable the approved Tailscale boot revalidation service")
+    source.add_argument("--revalidate-recovery-tailscale-boot", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--prepare-recovery-https", metavar="PRIVATE_DIRECTORY",
+                        help="prepare an independently trusted recovery HTTPS request from protected installer inputs")
+    source.add_argument("--prepare-local-recovery-https", action="store_true",
+                        help="prepare independent localhost recovery HTTPS from the installed Host copy")
+    source.add_argument("--prepare-tailscale-recovery-https", metavar="PRIVATE_DIRECTORY",
+                        help="prepare a certificate review for an independently enrolled Tailscale recovery node")
     source.add_argument("--review-recovery-https", metavar="OPERATION_ID")
     source.add_argument("--apply-recovery-https", metavar="OPERATION_ID")
     source.add_argument("--export-recovery-https-ca", metavar="OPERATION_ID")
+    source.add_argument("--renew-tailscale-recovery-https", action="store_true",
+                        help="renew the published dedicated Tailscale recovery certificate when due")
     source.add_argument("--bootstrap", choices=('prepare-plan', 'stage', 'status', 'prepare-key', 'save-key', 'acknowledge-key',
                                                'authorize-browser', 'revoke-browser',
                                                *_HOST_ACTIVATION_ACTIONS),
@@ -173,8 +272,8 @@ def main(argv=None):
     parser.add_argument("--https-review-sha256", metavar="SHA256")
     parser.add_argument("--https-approval-sha256", metavar="SHA256")
     parser.add_argument("--save-key-to", metavar="ABSOLUTE_FILE", help="create a private file in an existing Root-only directory")
-    parser.add_argument("--installer-selection", metavar="DIRECTORY", help="protected installer selection for Host source review")
-    parser.add_argument("--host-copy-sha256", metavar="SHA256", help="exact installed-copy receipt for Host source review")
+    parser.add_argument("--installer-selection", metavar="DIRECTORY", help="protected installer selection")
+    parser.add_argument("--host-copy-sha256", metavar="SHA256", help="exact installed-copy receipt")
     parser.add_argument("--disk-path", action="append", dest="paths", help="filesystem to monitor (repeatable)")
     parser.add_argument("--observer-socket", help="enrolled read-only host progress socket")
     parser.add_argument('--upgrade-observer-socket', help='enrolled independent read-only update progress socket')
@@ -188,9 +287,44 @@ def main(argv=None):
     listener_inputs = (args.listener_worker_receipt_sha256, args.listener_loopback_port,
                        args.listener_review_sha256, args.listener_approval_sha256)
     listener_origin = (args.listener_origin_operation,args.listener_origin_receipt_sha256)
-    unrelated = (*bootstrap_args, args.paths, args.observer_socket, args.upgrade_observer_socket,
-                 args.installer_selection, args.host_copy_sha256)
+    other_modes = (*bootstrap_args, args.paths, args.observer_socket, args.upgrade_observer_socket)
+    unrelated = (*other_modes, args.installer_selection, args.host_copy_sha256)
     https_inputs = (args.https_review_sha256, args.https_approval_sha256)
+    if args.renew_tailscale_recovery_https:
+        if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
+            parser.error('Tailscale recovery renewal uses its fixed protected installation inputs.')
+        return _run_https_install('renew-tailscale', None, None, None)
+    if args.enable_recovery_tailscale_boot or args.revalidate_recovery_tailscale_boot:
+        if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
+            parser.error('Tailscale boot uses its fixed protected installation inputs.')
+        action = 'enable' if args.enable_recovery_tailscale_boot else 'revalidate'
+        return _run_recovery_tailscale_boot(action)
+    if args.apply_recovery_tailscale_relay:
+        if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
+            parser.error('Tailscale relay apply reads its fixed protected installation inputs.')
+        return _apply_recovery_tailscale_relay()
+    if args.verify_recovery_tailscale is not None or args.relay_recovery_tailscale is not None:
+        if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
+            parser.error('Tailscale recovery takes only its protected input directory.')
+        if args.relay_recovery_tailscale is not None:
+            return _relay_recovery_tailscale(args.relay_recovery_tailscale)
+        return _verify_recovery_tailscale(args.verify_recovery_tailscale)
+    if args.prepare_recovery_https is not None or args.prepare_tailscale_recovery_https is not None:
+        from .bootstrap_source import hash_value
+        if (any(value is not None for value in (*other_modes, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs))
+                or args.installer_selection is None or not hash_value(args.host_copy_sha256)):
+            parser.error('Recovery HTTPS preparation requires protected inputs, the installer selection and exact installed-copy receipt.')
+        action, inputs = (('prepare-online', args.prepare_recovery_https) if args.prepare_recovery_https is not None
+                          else ('prepare-tailscale', args.prepare_tailscale_recovery_https))
+        return _run_https_install(action, inputs, None, None,
+                                  selection=args.installer_selection, copy_sha=args.host_copy_sha256)
+    if args.prepare_local_recovery_https:
+        from .bootstrap_source import hash_value
+        if (any(value is not None for value in (*other_modes, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs))
+                or args.installer_selection is None or not hash_value(args.host_copy_sha256)):
+            parser.error('Local HTTPS preparation requires the installer selection and exact installed-copy receipt.')
+        return _run_https_install('prepare-local', None, None, None,
+                                  selection=args.installer_selection, copy_sha=args.host_copy_sha256)
     https_operation = args.review_recovery_https or args.apply_recovery_https or args.export_recovery_https_ca
     if args.recovery_https_edge or https_operation is not None:
         if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin)):
@@ -287,7 +421,7 @@ def main(argv=None):
         from .host_source_publication import review as review_host_source
         return review_host_source(args.review_host_source, args.installer_selection, args.host_copy_sha256)
     if args.installer_selection is not None or args.host_copy_sha256 is not None:
-        parser.error('Installer selection and copy receipt are only accepted for Host source review.')
+        parser.error('Installer selection and copy receipt require Host source review or HTTPS preparation.')
     if args.verify_host_source is not None:
         if args.paths is not None or args.observer_socket is not None:
             parser.error('Host source verification cannot be combined with status-service options.')

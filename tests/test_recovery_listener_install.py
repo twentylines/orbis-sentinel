@@ -1,6 +1,7 @@
 """Exercise the retained setup writer against a real sole owner and local TLS."""
 
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+import errno
 import http.client
 import http.server
 import io
@@ -16,6 +17,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.parse import urlsplit
 
 from orbis_sentinel import bootstrap_control, bootstrap_host_transition, bootstrap_source, recovery_bootstrap, recovery_config, recovery_control
 from orbis_sentinel import collector_execution, recovery_backend_tls, recovery_gateway, recovery_https_install, recovery_https_edge
@@ -235,7 +237,7 @@ class ListenerInstallTests(unittest.TestCase):
             self.fail_phase = None
             raise OSError('Fixture lost durable reply')
 
-    def prepare_source(self):
+    def prepare_source(self, *, generation=7):
         p = self.provision
         p.review['origin'] = self.origin
         p.plan['scope']['origin'] = self.origin
@@ -248,7 +250,7 @@ class ListenerInstallTests(unittest.TestCase):
         prior = encoded({'origin': self.origin, 'mode': 'unmanaged'})
         self.write_private(self.host / 'credential-admission.json', prior)
         previous = encoded({'schema': 'orbis.recovery-admission-history.v1', 'installationId': p.review['installationId'],
-            'mode': 'unmanaged', 'managedEver': False, 'generation': 7, 'configSha256': digest(prior)})
+            'mode': 'unmanaged', 'managedEver': False, 'generation': generation, 'configSha256': digest(prior)})
         self.write_private(p.namespace / 'recovery-admission-history.json', previous)
         p.review['previousAdmissionSha256'] = p.plan['configSha256'] = digest(prior)
         p.review['hostHistorySha256'] = p.plan['historySha256'] = digest(previous)
@@ -539,7 +541,7 @@ class ListenerInstallTests(unittest.TestCase):
                 client.call(operation, args)
         self.assertFalse((self.recovery / 'profiles').exists())
 
-    def make_origin_terminal(self,public_edge=None):
+    def make_origin_terminal(self,public_edge=None,*,local=False,tailnet=False,initial=False):
         # Controlled installed Docker/B observations surround real retained D1
         # state and the production reader of the protected 2A file graph.
         p = self.provision
@@ -578,6 +580,18 @@ class ListenerInstallTests(unittest.TestCase):
                   'custody':{'hostCopySha256':'c'*64},'ingress':{'proxyId':self.proxy['Id']},'edge':edge,
                   'oldHistorySha256':digest(older_history),'oldAdmissionSha256':digest(older_config),
                   'oldEnvironmentSha256':digest(older_env),'newEnvironmentSha256':digest(env)}
+        if local or tailnet:
+            schema = recovery_backend_tls.ORIGIN_TAILSCALE_REQUEST if tailnet else recovery_backend_tls.ORIGIN_LOCAL_REQUEST
+            mode = recovery_https_edge.TAILSCALE_INGRESS if tailnet else recovery_backend_tls.LOCAL_INGRESS
+            address = '127.0.0.2' if tailnet else '127.0.0.1'
+            observed_request.update(schema=schema,address=address,
+                                    edge={key:edge[key] for key in ('generation','receiptSha256')})
+            review.update(requestSha256=digest(encoded(observed_request)),guardSha256=None,dashboardHosts=[],
+                          ingress={'mode':mode,'address':address})
+        if initial:
+            self.assertTrue(local or tailnet)
+            review.update(oldOrigin=None,oldHistorySha256=None,oldAdmissionSha256=None,priorJournal=None,
+                          priorOriginFields={'dotenv':False,'container':False})
         approval = {'schema':names['ORIGIN_APPROVAL'],'operationId':operation,'installationId':scope['installationId'],
                     'reviewSha256':digest(encoded(review)),'approvalId':'d'*64}
         bind = {key:approval[key] for key in ('operationId','installationId','reviewSha256')}
@@ -585,6 +599,9 @@ class ListenerInstallTests(unittest.TestCase):
         plan = {'schema':names['SCHEMA'],'request':request,'managedEver':False,'previousGeneration':6,
                 'dependencies':{'main':main,'installationId':scope['installationId'],'sentinel':p.plan['runtime']},
                 'previousHistorySha256':digest(older_history),'previousConfigSha256':digest(older_config)}
+        if initial:
+            self.assertEqual(current_history['generation'],1)
+            plan.update(previousGeneration=0,previousHistorySha256=None,previousConfigSha256=None,journal=None)
         ready = {'schema':names['ORIGIN_READY'],**bind,'main':main,'origin':self.origin,
                  'planSha256':digest(encoded(plan)),'envSha256':digest(env)}
         authorization = encoded({'root':str(root),'planSha256':ready['planSha256'],'approvalId':'5'*64})
@@ -600,13 +617,16 @@ class ListenerInstallTests(unittest.TestCase):
                     'historySha256':p.plan['historySha256'],'admissionSha256':p.plan['configSha256']}
         networks = {'tipi':{'NetworkID':'e'*64}}
         candidate = {'id':main['id'],'definitionSha256':definition,'networksSha256':digest(encoded(networks))}
-        for filename,value in {'request.json':observed_request,'review.json':review,'approval.json':approval,
-                              'complete.json':terminal,'v1-ready.json':ready,'v1-plan.json':plan,
-                              'intent.json':{'schema':names['ORIGIN_INTENT'],**bind},'candidate.json':candidate,
-                              'ingress-receipt.json':{'schema':names['ORIGIN_INGRESS'],**bind,
-                                                       'ingress':review['ingress'],'edge':edge},
-                              'prior-history.json':older_history,'prior-admission.json':older_config,
-                              'prior-environment.json':older_env}.items():
+        ingress = {'schema':names['ORIGIN_INGRESS'],**bind,'ingress':review['ingress'],'edge':edge}
+        if local or tailnet:
+            ingress.update(guardSha256=None,evidence={'tls':'retained-tailscale.v3' if tailnet else 'retained-loopback.v4'})
+        files = {'request.json':observed_request,'review.json':review,'approval.json':approval,
+                 'complete.json':terminal,'v1-ready.json':ready,'v1-plan.json':plan,
+                 'intent.json':{'schema':names['ORIGIN_INTENT'],**bind},'candidate.json':candidate,
+                 'ingress-receipt.json':ingress,'prior-environment.json':older_env}
+        if not initial:
+            files.update({'prior-history.json':older_history,'prior-admission.json':older_config})
+        for filename,value in files.items():
             self.write_private(path/filename,value if type(value) is bytes else encoded(value))
         self.product.MAXIMUM = 2*1024*1024
         self.product._encoded = original_encoder
@@ -674,38 +694,110 @@ class ListenerInstallTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.actor.apply(*arguments[:-1])
 
-    def paired_fixture(self):
+    def paired_fixture(self, *, local=False, tailnet=False, initial=False):
         https = recovery_https_install
         edge = recovery_https_edge
         public = edge_fixtures.RecoveryEdgeTests()
         public.setUp()
         self.addCleanup(public.doCleanups)
+        if local or tailnet:
+            self.start(mock.patch.object(https,'SSL_TOOL',public.tool))
+            public.sock.close()
+            public.sock = edge_fixtures.FixtureListener()
+            self.addCleanup(public.sock.close)
+            public.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                public.sock.bind(('127.0.0.2' if tailnet else '127.0.0.1', 9443))
+                public.sock.listen(16)
+                with socket.socket() as reservation:
+                    reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    reservation.bind(('127.0.0.1', 9444))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    self.skipTest('Fixed recovery loopback ports occupied')
+                if tailnet and error.errno == errno.EADDRNOTAVAIL:
+                    self.skipTest('The dedicated recovery loopback address is unavailable')
+                raise
+            self.port = 9444
         profile = {**public.config,'upstreamPort':self.port}
+        if local:
+            profile = https._local_profile()
+        elif tailnet:
+            hostname = 'recovery.example.ts.net'
+            profile.update(origin=f'https://{hostname}:9443', bind='127.0.0.2')
+            public.chain, public.key = public.certificate('tailnet', hostname)
+            public.context = ssl.create_default_context(cafile=str(public.chain))
         self.origin = profile['origin']
         state_root = self.base/'edge-state'
-        gen = '9'*64
+        source = {'selectionDirectory':str(self.base/'selected-release'),'hostCopySha256':'3'*64}
+        gen = https._local_operation(source) if local else '9'*64
+        installation = self.provision.review['installationId']
         generation = state_root/'generations'/gen
         generation.mkdir(mode=0o700,parents=True)
         for path in (state_root,state_root/'generations'):
             path.chmod(0o700)
         (state_root/'active').symlink_to('generations/'+gen)
         profile_bytes = encoded(profile)
-        chain = public.chain.read_bytes()
-        certificate = edge._leaf_hash(chain)
-        self.write_private(generation/'profile.json',profile_bytes)
-        self.write_private(generation/'chain.pem',chain)
-        certificate_bytes = encoded({'profileSha256':digest(profile_bytes),'certificateSha256':certificate,
-                                     'chainSha256':digest(chain),'leafExpiresAtSec':int(time.time())+3600})
         operation = state_root/'operations'/gen
         operation.mkdir(mode=0o700,parents=True)
         operation.parent.chmod(0o700)
+        package = {'launcher':str(self.release/'bin/orbis-sentinel'),'binding':{'packageSha256':'0'*64}}
+        if local or tailnet:
+            request = {'installationId':installation,'operationId':gen,'profile':profile,
+                       'root':str(self.provision.review['root']),'context':self.provision.review['context'],
+                       'daemon':self.provision.review['daemon'],'previous':None}
+            review_scope = {}
+            if tailnet:
+                request.update(schema=https.TAILSCALE_REQUEST,mode='import',dashboardHosts=['dashboard.test'],
+                               dashboardHttpsPorts=[443],
+                               tailscale={'tailnet':'example.test','nodeId':'nFixture','tag':'tag:recovery','relayPort':9445})
+                chain = public.chain.read_bytes()
+                self.write_private(generation/'profile.json',profile_bytes)
+                self.write_private(generation/'chain.pem',chain)
+                units = https.relay_units
+                sources = {name:(Path(__file__).resolve().parents[1]/'packaging/systemd'/name).read_bytes()
+                           for name in units.NAMES}
+                relay = encoded(units.plan(sources,'/opt/orbis-sentinel/releases/1.0.0/bin/orbis-sentinel',9445))
+                self.write_private(operation/units.PLAN_FILE,relay)
+                review_scope['tailscaleRelayUnitsSha256'] = digest(relay)
+                facts = {'certificateSha256':edge._leaf_hash(chain),'chainSha256':digest(chain),
+                         'leafExpiresAtSec':https._certificate_expiry(https._certificates(chain)[0])}
+            else:
+                request.update(schema=https.LOCAL_REQUEST,mode='local',provisioning=source)
+                with PrivateDirectory(state_root) as root, PrivateDirectory(generation) as leaf:
+                    facts = https.EdgeInstall(lambda:None)._generate(root,leaf,request,{},None)
+                public.chain, public.key = (generation/name for name in ('chain.pem','key.pem'))
+                public.context = ssl.create_default_context(cafile=str(generation/'trust.pem'))
+                chain = public.chain.read_bytes()
+            reviewed = encoded({'schema':https.REVIEW,'operationId':gen,'installationId':installation,
+                                'requestSha256':digest(encoded(request)),'package':package['binding'],'imports':{},
+                                **review_scope})
+            approval = encoded({'schema':https.APPROVAL,'operationId':gen,'installationId':installation,
+                                 'reviewSha256':digest(reviewed),'approvalId':'2'*64})
+            intent = https._binding(request,(reviewed,approval))
+            for name, body in (('request.json',encoded(request)),('review.json',reviewed),('approval.json',approval),
+                               ('intent.json',encoded(intent)),('credential-generation.json',encoded(facts))):
+                self.write_private(operation/name,body)
+            certificate_bytes = encoded(https._result(intent,request,facts))
+            certificate = facts['certificateSha256']
+        else:
+            chain = public.chain.read_bytes()
+            certificate = edge._leaf_hash(chain)
+            self.write_private(generation/'profile.json',profile_bytes)
+            self.write_private(generation/'chain.pem',chain)
+            certificate_bytes = encoded({'profileSha256':digest(profile_bytes),'certificateSha256':certificate,
+                                         'chainSha256':digest(chain),'leafExpiresAtSec':int(time.time())+3600})
         self.write_private(operation/'complete.json',certificate_bytes)
         reference = {'generation':gen,'receiptSha256':digest(certificate_bytes),'profileSha256':digest(profile_bytes),
                      'certificateSha256':certificate}
-        package = {'launcher':str(self.release/'bin/orbis-sentinel'),'binding':{'packageSha256':'0'*64}}
+
+        if tailnet:
+            self.start(mock.patch.object(https.RetainedEdge,'context',return_value=public.context))
+        elif not local:
+            request = {'operationId':gen,'profile':profile}
 
         @contextmanager
-        def held(candidate,install,verify):
+        def held(candidate,install,verify,**options):
             if candidate != reference or install != self.provision.review['installationId']:
                 raise ValueError('Crossed public fixture')
             def current():
@@ -713,17 +805,21 @@ class ListenerInstallTests(unittest.TestCase):
                 if getattr(self,'edge_start_fault',None)=='expired' and not self.edge_state['ready']:
                     raise ValueError('Fixture retained public leaf expired')
             current()
-            yield https.RetainedEdge(package,{'operationId':gen,'profile':profile},
-                                  {'certificateSha256':certificate},chain,reference,current)
+            yield https.RetainedEdge(package,request,{'certificateSha256':certificate},chain,reference,current)
 
         self.provision.plan['main'].update(publicationSha256='b'*64,definitionSha256='4'*64,
                                           protocol='orbis.credentials.v1',storageRestartPolicy='no')
         self.provision.plan['runtime']['artifactSha256'] = '0'*64
-        args = self.prepare_source()
-        origin,_ = self.make_origin_terminal(reference)
+        args = self.prepare_source(generation=1 if initial else 7)
+        origin, origin_dir = self.make_origin_terminal(reference,local=local,tailnet=tailnet,initial=initial)
+        self.origin_dir = origin_dir
+        self.public_edge_fixture = public
         self.start(mock.patch.object(https,'STATE',state_root))
         self.start(mock.patch.object(https,'UNIT_ROOT',self.units))
-        self.start(mock.patch.object(https,'held_public_edge',side_effect=held))
+        if local:
+            self.start(mock.patch.object(https.EdgeInstall,'_package',side_effect=lambda: nullcontext((package,lambda:None))))
+        else:
+            self.start(mock.patch.object(https,'held_public_edge',side_effect=held))
         self.start(mock.patch.object(recovery_backend_tls,'LISTENER_ROOT',self.base/'listener-pair'))
         self.start(mock.patch.object(recovery_backend_tls,'AUTHORITY_ROOT',self.base/'issuer-pair'))
         self.start(mock.patch.object(collector_execution,'_root'))
@@ -746,22 +842,13 @@ class ListenerInstallTests(unittest.TestCase):
         (record/'environ').write_bytes(b'INVOCATION_ID='+self.process['invocationId'].encode('ascii')+b'\0')
         (record/'stat').write_bytes(b'1 (fixture) '+b'0 '*19+str(self.process['startTicks']).encode('ascii'))
 
-        response = self.actor.review(*args,builtin=origin)
-        journal = self.provision.namespace/listener.OPERATIONS/response['operationId']
-        plan = decode((journal/'review.json').read_bytes())
-        approval = encoded({'schema':listener.APPROVAL,'operationId':response['operationId'],
-                            'installationId':self.provision.review['installationId'],'reviewSha256':response['reviewSha256'],
-                            'approvalId':'6'*64})
-        self.write_private(journal/'approval.json',approval)
-        arguments = (*args,response['reviewSha256'],digest(approval),origin)
-        self.actor.prepare_backend(*arguments)
         before = [711,'b'*32,110]
         after = [712,'c'*32,120]
         restored = [713,'d'*32,130]
         state = {'worker':before,'ready':True,'dropinLoaded':False}
         self.edge_state = state
         self.expected_attached_edge = after
-        context = edge.server_context(str(public.chain),str(public.key),'recovery.test')
+        context = edge.server_context(str(public.chain),str(public.key),urlsplit(self.origin).hostname)
         actions = []
         active = []
 
@@ -782,7 +869,11 @@ class ListenerInstallTests(unittest.TestCase):
             if pairing:
                 credentials = self.base/'loaded-edge-creds'
                 credentials.mkdir(mode=0o700)
-                packet_path = state_root/https.ATTACHMENTS/response['operationId']/'edge.json'
+                dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
+                sources = [line.split(':',1)[1] for line in dropin.read_text().splitlines()
+                           if line.startswith('LoadCredential='+edge.BACKEND_FILES[0]+':')]
+                self.assertEqual(len(sources),1)
+                packet_path = Path(sources[0])
                 packet = decode(packet_path.read_bytes())
                 authority = recovery_backend_tls.AUTHORITY_ROOT/packet['pairId']
                 values = (profile_bytes,chain,public.key.read_bytes(),packet_path.read_bytes(),
@@ -890,7 +981,164 @@ class ListenerInstallTests(unittest.TestCase):
         self.start(mock.patch.object(https,'_wire_fingerprint',side_effect=wire_fingerprint))
         self.start(mock.patch.object(https.EdgeAttachment,'loaded_credentials',side_effect=loaded_credentials))
         start_edge(pairing=False)
+        response = self.actor.review(*args,builtin=origin)
+        journal = self.provision.namespace/listener.OPERATIONS/response['operationId']
+        plan = decode((journal/'review.json').read_bytes())
+        approval = encoded({'schema':listener.APPROVAL,'operationId':response['operationId'],
+                            'installationId':self.provision.review['installationId'],'reviewSha256':response['reviewSha256'],
+                            'approvalId':'6'*64})
+        self.write_private(journal/'approval.json',approval)
+        arguments = (*args,response['reviewSha256'],digest(approval),origin)
+        self.actor.prepare_backend(*arguments)
         return arguments,journal,plan,boot,actions
+
+    def test_retained_v4_localhost_reaches_the_same_root_worker_over_both_tls_legs(self):
+        arguments, journal, plan, _boot, actions = self.paired_fixture(local=True)
+        self.assertEqual(plan['scope']['origin'], 'https://localhost:9443')
+        self.assertEqual(plan['listenPort'], 9444)
+        self.assertEqual(plan['transport']['origin']['ingressMode'], recovery_backend_tls.LOCAL_INGRESS)
+        with self.assertRaises(ValueError):
+            self.actor.review(*arguments[:3], 9445, builtin=arguments[-1])
+        with self.assertRaises(ValueError):
+            self.actor.review(*arguments[:4])
+        original = self.origin_dir/'ingress-receipt.json'
+        signed_body = original.read_bytes()
+        self.write_private(original, encoded({**decode(signed_body),'evidence':{'tls':'unverified'}}))
+        with self.assertRaises(ValueError):
+            self.actor.apply_builtin(*arguments)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(actions, [])
+        self.write_private(original, signed_body)
+
+        result = self.actor.apply_builtin(*arguments)
+        self.assertEqual(result['phase'], 'listener-verified')
+        self.assertEqual(self.actor.apply_builtin(*arguments), result)
+        review, receipt = self.receipt_review()
+        self.assertEqual(listener.read_setup_receipt(self.recovery, review), receipt)
+        with recovery_config.RecoveryConfig(self.config) as config, listener.setup_profile(config,self.config) as setup:
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review,marker_sha=setup.sha256,setup=setup),receipt)
+        paired = decode((self.recovery/listener.PAIRED_FILE).read_bytes())
+        self.assertEqual(paired['listenerSocket']['port'], 9444)
+        self.assertEqual(paired['edge']['socket']['port'], 9443)
+        self.assertEqual(paired['proof']['certificateSha256'],plan['transport']['origin']['publicEdge']['certificateSha256'])
+        self.assertEqual(decode((journal/'intent.json').read_bytes())['phase'], 'complete')
+        base, api = recovery_gateway.BASE, recovery_gateway.API
+        context = self.public_edge_fixture.context
+        headers = {'Origin': 'https://localhost:9443', 'Content-Type': 'application/json'}
+        with closing(http.client.HTTPSConnection('localhost',9443,context=context,timeout=3)) as client:
+            client.request('GET', base + '/')
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertTrue(listener._binding_cookie(response.getheaders()))
+            response.read()
+            client.request('POST', api + '/login', body=b'{}', headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertFalse(response.getheader('Set-Cookie'))
+            response.read()
+            client.request('GET', base + '/', headers={recovery_gateway.LOCAL_EDGE_PUBLICATION: 'forged browser header'})
+            response = client.getresponse()
+            self.assertEqual(response.status, 400)
+            self.assertIsNone(response.getheader(recovery_gateway.LOCAL_EDGE_PUBLICATION))
+            response.read()
+            # The paired-publication tests exercise the real durable proof.
+            # This fixture isolates the private assertion/response on both TLS legs.
+            with mock.patch.object(recovery_sessions.RecoverySessions, 'check_local_edge_publication') as gate:
+                client.request('POST', api + '/login', body=b'{}', headers=headers)
+                response = client.getresponse()
+                self.assertEqual(response.status, 400)
+                response.read()
+                self.assertIsNone(response.getheader(recovery_gateway.LOCAL_EDGE_PUBLICATION))
+                self.assertIsNone(response.getheader('Set-Cookie'))
+                gate.assert_called_once()
+                transport = decode((self.recovery/listener.PAIRED_FILE).read_bytes())
+                self.assertEqual(gate.call_args.args[:2], (
+                    'https://localhost:9443', '.'.join((plan['scope']['installationId'], plan['markerSha256'],
+                                                       transport['pairSha256']))))
+        with closing(http.client.HTTPSConnection('localhost',9443,timeout=3)) as client:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                client.request('GET', base + '/')
+
+    def test_retained_local_initial_admission_attaches_without_a_prior_v1_record(self):
+        arguments, _, plan, _, actions = self.paired_fixture(local=True, initial=True)
+        self.assertEqual(plan['transport']['origin']['ingressMode'], recovery_backend_tls.LOCAL_INGRESS)
+        with socket.socket() as competing:
+            competing.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            competing.bind(('127.0.0.1', 9444))
+            competing.listen(1)
+            with self.assertRaises(OSError):
+                listener._new_listener_footprint(self.product,9444)
+        illicit = self.origin_dir / 'prior-history.json'
+        self.write_private(illicit, b'{}')
+        with self.assertRaises(ValueError):
+            self.actor.apply_builtin(*arguments)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(actions, [])
+        illicit.unlink()
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'], 'listener-verified')
+        review, receipt = self.receipt_review()
+        self.assertEqual(listener.read_setup_receipt(self.recovery, review), receipt)
+
+    def test_retained_tailnet_origin_attaches_with_both_tls_legs_and_no_dns(self):
+        arguments, _, plan, _, actions = self.paired_fixture(tailnet=True, initial=True)
+        self.assertEqual(plan['transport']['origin']['ingressMode'], recovery_https_edge.TAILSCALE_INGRESS)
+        self.assertEqual(plan['scope']['origin'], 'https://recovery.example.ts.net:9443')
+        ingress = self.origin_dir / 'ingress-receipt.json'
+        original = ingress.read_bytes()
+        self.write_private(ingress, encoded({**decode(original), 'evidence': {'tls': 'retained-loopback.v4'}}))
+        with self.assertRaises(ValueError):
+            self.actor.apply_builtin(*arguments)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(actions, [])
+        self.write_private(ingress, original)
+
+        resolver = socket.getaddrinfo
+
+        def numeric_only(host, *args, **kwargs):
+            self.assertIn(host, ('127.0.0.1', '127.0.0.2'))
+            return resolver(host, *args, **kwargs)
+
+        with mock.patch.object(socket, 'getaddrinfo', side_effect=numeric_only):
+            https = recovery_https_install
+            write = https._exact_component
+            def lose_selector_write(directory,name,body):
+                write(directory,name,body)
+                if name == https.SELECTED_ATTACH_CREDENTIAL:
+                    raise OSError('Fixture lost the selected envelope staging reply')
+            with (mock.patch.object(https,'_exact_component',side_effect=lose_selector_write),
+                  self.assertRaisesRegex(OSError,'lost the selected envelope')):
+                self.actor.apply_builtin(*arguments)
+            dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
+            self.assertFalse(dropin.exists())
+            envelope_path = https.STATE/'active'/https.SELECTED_ATTACH_CREDENTIAL
+            staged = envelope_path.stat()
+            result = self.actor.apply_builtin(*arguments)
+            self.assertEqual(result['phase'], 'listener-verified')
+            self.assertEqual(envelope_path.stat().st_ino,staged.st_ino)
+            self.assertEqual(self.actor.apply_builtin(*arguments), result)
+            review, receipt = self.receipt_review()
+            self.assertEqual(listener.read_setup_receipt(self.recovery, review), receipt)
+        paired = decode((self.recovery/listener.PAIRED_FILE).read_bytes())
+        self.assertEqual(paired['edge']['socket']['address'], '127.0.0.2')
+        self.assertEqual(paired['listenerSocket']['address'], '127.0.0.1')
+        https = recovery_https_install
+        retained = https.STATE/https.ATTACHMENTS/plan['operationId']/'edge.json'
+        selected = https.STATE/'active'/https.SELECTED_ATTACH_CREDENTIAL
+        envelope = retained.read_bytes()
+        self.assertEqual(selected.read_bytes(),envelope)
+        attachment = decode((https.STATE/https.ATTACHMENT).read_bytes())
+        self.assertEqual(attachment['schema'],https.SELECTED_ATTACH_SCHEMA)
+        dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
+        self.assertIn(str(selected),dropin.read_text())
+        self.write_private(selected,encoded({**decode(envelope),'publicLeafSha256':'0'*64}))
+        with self.assertRaises(ValueError):
+            listener.read_setup_receipt(self.recovery,review)
+        with (recovery_config.RecoveryConfig(self.config) as config,
+              self.assertRaises(ValueError),
+              listener._probe_edge(config,self.marker.read_bytes())):
+            self.fail('A crossed deployment packet must not produce a held edge')
+        self.write_private(selected,envelope)
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
 
     def test_builtin_terminal_uses_both_tls_legs_and_same_owner_before_fence_retires(self):
         arguments,journal,plan,boot,actions = self.paired_fixture()

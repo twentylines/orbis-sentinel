@@ -44,7 +44,7 @@ class BootstrapFixture(unittest.TestCase):
         patch = mock.patch.object(sessions, '_OWNER_UID', os.getuid())
         patch.start(); self.addCleanup(patch.stop)
         self.now = 1_800_000_000_000
-        self.origin = 'https://recovery.example'
+        self.origin = getattr(self, 'fixture_origin', 'https://recovery.example')
         self.op, self.installation = '1' * 64, '2' * 64
         self.credential = secrets.token_urlsafe(16)
         self.root = self.base / getattr(self, 'root_leaf', 'recovery'); self.root.mkdir(mode=0o700)

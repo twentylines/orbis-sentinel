@@ -112,7 +112,8 @@ def validate_progress(value):
             or type(job["id"]) is not str or not _ID.fullmatch(job["id"])
             or type(job["targetTag"]) is not str or len(job["targetTag"]) > 100 or not _TAG.fullmatch(job["targetTag"])
             or type(job["state"]) is not str or job["state"] not in {"queued", "running", "recovering", "complete", "failed", "interrupted"}
-            or job["phase"] not in (None, "downloading", "installing", "restarting", "verifying", "recovering")):
+            or job["phase"] not in (None, "preparing", "downloading", "updating-sentinel", "updating-host",
+                                     "installing", "restarting", "starting", "verifying", "recovering")):
         raise ValueError("progress is unavailable")
     if "download" in job:
         item = job["download"]
@@ -136,6 +137,10 @@ def _pairs(items):
             raise ValueError("duplicate field")
         result[key] = value
     return result
+
+
+class _UnsupportedProgressRoute(ValueError):
+    pass
 
 
 class ObserverClient:
@@ -171,7 +176,7 @@ class ObserverClient:
             raise ValueError("observer peer is unavailable")
         return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
 
-    def _exchange(self, route, deadline):
+    def _exchange(self, route, deadline, *, allow_unsupported=False):
         before = self._identity()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             def timeout():
@@ -196,7 +201,8 @@ class ObserverClient:
                     raise ValueError("headers exceed limit")
             header, body = data.split(b"\r\n\r\n", 1)
             lines = header.split(b"\r\n")
-            if len(header) > 4096 or lines[0] not in (b"HTTP/1.1 200 OK", b"HTTP/1.0 200 OK"):
+            unsupported = allow_unsupported and lines[0] == b"HTTP/1.1 400 Bad Request"
+            if len(header) > 4096 or (not unsupported and lines[0] not in (b"HTTP/1.1 200 OK", b"HTTP/1.0 200 OK")):
                 raise ValueError("observer is unavailable")
             headers = {}
             for line in lines[1:]:
@@ -217,6 +223,10 @@ class ObserverClient:
                 body += chunk
             if len(body) != length or self._identity() != before:
                 raise ValueError("observer identity or response changed")
+        if unsupported:
+            if body != b'{"error":"Unavailable"}':
+                raise ValueError("observer is unavailable")
+            raise _UnsupportedProgressRoute("extended observer progress is unavailable")
         return json.loads(body.decode("utf-8"), object_pairs_hook=_pairs)
 
     def read(self, *, deadline=None):
@@ -224,7 +234,11 @@ class ObserverClient:
         capability = self._exchange("/v1/capability", deadline)
         if capability != _CAPABILITY or type(capability.get("protocolVersion")) is not int:
             raise ValueError("observer capability is unavailable")
-        return validate_progress(self._exchange("/v1/core-operation/progress", deadline))
+        try:
+            progress = self._exchange("/v2/core-operation/progress", deadline, allow_unsupported=True)
+        except _UnsupportedProgressRoute:
+            progress = self._exchange("/v1/core-operation/progress", deadline)
+        return validate_progress(progress)
 
     def read_capture(self, point, *, deadline=None):
         if type(point) is not str or not _ID.fullmatch(point):
