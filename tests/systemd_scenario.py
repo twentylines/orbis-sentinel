@@ -167,7 +167,7 @@ def independent_progress(operation='12345678-1234-4123-8123-123456789abc'):
     listener.settimeout(0.2)
     stop, errors = threading.Event(), []
     progress = {'version': 1, 'job': {'id': operation,
-        'state': 'running', 'targetTag': 'v0.9.2', 'phase': 'installing'}}
+        'state': 'running', 'targetTag': 'v0.9.2', 'phase': 'updating-sentinel'}}
 
     def serve():
         while not stop.is_set():
@@ -195,7 +195,7 @@ def independent_progress(operation='12345678-1234-4123-8123-123456789abc'):
                     if route == b'GET /v1/capability HTTP/1.1':
                         payload = {'schema': 'orbis.sentinel-observer.v1', 'protocolVersion': 1,
                                    'kind': 'core-update-progress'}
-                    elif route == b'GET /v1/core-operation/progress HTTP/1.1':
+                    elif route == b'GET /v2/core-operation/progress HTTP/1.1':
                         payload = progress
                     else:
                         raise AssertionError('Independent observer requested an unrelated route')
@@ -275,10 +275,13 @@ def managed_observer_api_roundtrip(record):
             # its successor. Exercise the actual socket dependency at that
             # boundary using this explicitly disposable Host placeholder.
             systemd.run('stop', 'orbis-host.service')
+            progress['job']['phase'] = 'updating-host'
+            await_progress(progress)
             systemd.run('start', 'orbis-host.service')
             replacement_host = activation._observer_host(activation.Systemd(), enrolled['profile'])
             assert replacement_host['InvocationID'] != original_host['InvocationID']
             activation._observer_socket(activation.Systemd(), True)
+            progress['job']['phase'] = 'starting'
             await_progress(progress)
             returned = activation.restore_observer_profile(prepared['ticket'], activation_lock_fd=lease)
             assert returned['restored'] and returned['profile'] is None
