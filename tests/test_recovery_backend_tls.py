@@ -346,7 +346,16 @@ class Pairs(unittest.TestCase):
         replace = os.replace
 
         def select(before,after):
-            return backend.publish_listener_selection(self.plan,intent,before,after,lambda:None)
+            # The request thread can still hold a shared selection lock as
+            # the client observes its response or TLS rejection.
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    return backend.publish_listener_selection(self.plan,intent,before,after,lambda:None)
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
 
         def interrupt(src,dst,*args,**kwargs):
             if dst == target.name:
@@ -394,14 +403,15 @@ class Pairs(unittest.TestCase):
             thread = threading.Thread(target=serve)
             thread.start()
             protocol = ssl.TLSVersion.TLSv1_3
-            denied = (ssl.SSLError,ConnectionResetError,http.client.RemoteDisconnected)
+            denied = (ssl.SSLError,ConnectionResetError,BrokenPipeError,http.client.RemoteDisconnected)
             try:
                 self.assertTrue(ready.wait(3))
                 self.assertEqual(errors,[])
                 self.assertEqual(query(PAIR,PAIR,protocol),200)
                 with self.assertRaises(denied):
                     query(receipt.generation,receipt.generation,protocol)
-                with mock.patch.object(backend.os,'replace',side_effect=interrupt), self.assertRaises(OSError):
+                with (mock.patch.object(backend.os,'replace',side_effect=interrupt),
+                      self.assertRaisesRegex(OSError, 'lost fixture write before publish')):
                     select(original,overlap)
                 self.assertFalse(target.exists())
                 self.assertEqual(query(PAIR,PAIR,protocol),200)
@@ -418,7 +428,8 @@ class Pairs(unittest.TestCase):
                 self.assertEqual(query(PAIR,PAIR,protocol),200)
                 select(original,overlap)
                 self.assertEqual(query(receipt.generation,receipt.generation,protocol),200)
-                with mock.patch.object(backend.os,'replace',side_effect=lost_reply), self.assertRaises(OSError):
+                with (mock.patch.object(backend.os,'replace',side_effect=lost_reply),
+                      self.assertRaisesRegex(OSError, 'lost fixture reply after publish')):
                     select(overlap,committed)
                 self.assertEqual(select(overlap,committed),digest(target.read_bytes()))
                 self.assertEqual(query(receipt.generation,receipt.generation,protocol),200)
@@ -580,7 +591,7 @@ class Pairs(unittest.TestCase):
                     for ctx,name in ((self.device(send=False),backend.SERVER_NAME),
                                      (self.device('server'),backend.SERVER_NAME),
                                      (self.same_authority_different_client(),backend.SERVER_NAME)):
-                        with self.assertRaises((ssl.SSLError,ConnectionResetError,http.client.RemoteDisconnected)):
+                        with self.assertRaises((ssl.SSLError,ConnectionResetError,BrokenPipeError,http.client.RemoteDisconnected)):
                             attempt(ctx,name)
                     wrong = self.device()
                     wrong.check_hostname = False
