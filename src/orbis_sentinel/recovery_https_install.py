@@ -39,6 +39,12 @@ UNIT = 'orbis-sentinel-recovery-https'
 SERVICE, SOCKET = UNIT + '.service', UNIT + '.socket'
 EDGE_PACKAGE_MEMBERS = (f'packaging/systemd/{SOCKET}', f'packaging/systemd/{SERVICE}',
                         'src/orbis_sentinel/recovery_https_edge.py', 'src/orbis_sentinel/recovery_https_install.py')
+LOCAL_ENROLLMENT_MEMBERS = (
+    *EDGE_PACKAGE_MEMBERS[:3],
+    'src/orbis_sentinel/bootstrap_source.py',
+    'src/orbis_sentinel/controller_return_readiness.py',
+    'src/orbis_sentinel/recovery_gateway.py',
+)
 REQUEST = 'orbis.sentinel-recovery-https-request.v1'
 ONLINE_REQUEST = 'orbis.sentinel-recovery-https-request.v2'
 TAILSCALE_REQUEST = 'orbis.sentinel-recovery-https-request.v3'
@@ -920,6 +926,17 @@ def _edge_package_binding(installation):
             'profileSha256':digest(encoded({name:members[name] for name in EDGE_PACKAGE_MEMBERS}))}
 
 
+def _require_compatible_local_edge(retained, current):
+    from .credential_floor import _version_order
+
+    previous_files = retained['producer']['installation']['files']
+    current_files = current['producer']['installation']['files']
+    if (_version_order(retained['binding']['version']) >= _version_order(current['binding']['version'])
+            or any(member not in previous_files or previous_files[member] != current_files.get(member)
+                   for member in LOCAL_ENROLLMENT_MEMBERS)):
+        fail()
+
+
 def _retained_runtime(pins, binding, *, require_launcher=False):
     """Read the exact previously installed payload for this recovery approval."""
     path = _runtime_closure_path(binding)
@@ -1063,8 +1080,13 @@ def _runtime_candidate(pins,marker,plan,public_binding,successor,*,previous=None
         return None
     target = new['installation']
     binding = _edge_package_binding(target)
+    listener_version = _version_order(plan['runtime']['version'])
+    target_version = _version_order(binding['version'])
     if (_version_order(binding['version']) <= _version_order(public_binding['version'])
-            or _version_order(binding['version']) <= _version_order(plan['runtime']['version'])
+            or target_version < listener_version
+            or (target_version == listener_version and
+                (binding['packageSha256'], binding['sourceCommit'])
+                != (plan['runtime']['artifactSha256'], plan['runtime']['sourceCommit']))
             or target['files'].get(LISTENER_UNIT_MEMBER,{}).get('sha256') != plan['unitSha256']
             or any(target['files'][member] != old['installation']['files'][member] for member in EDGE_PACKAGE_MEMBERS[:2])):
         return None
@@ -2099,7 +2121,7 @@ class EdgeInstall:
         """Stage the fixed localhost edge for independent Root approval."""
         source = _local_source(selection, copy_sha)
         operation = _local_operation(source)
-        with (self._package() as (package, package_check), closing(publisher._Pins()) as pins):
+        with (self._package() as (package, package_check), closing(publisher._Pins()) as pins, ExitStack() as resources):
             binding = _local_installation(pins, operation, source)
             request = _check_request({'schema': LOCAL_REQUEST, 'operationId': operation, **binding,
                                       'profile': _local_profile(), 'mode': 'local', 'previous': None,
@@ -2115,11 +2137,17 @@ class EdgeInstall:
                 root.verify()
                 if active is not None:
                     earlier, review, facts, retained = _previous(root, binding['installationId'], active, None)
-                    if (earlier['schema'] != LOCAL_REQUEST or review['package'] != package['binding']
+                    if (earlier['schema'] != LOCAL_REQUEST
                             or any(os.path.lexists(root.path / name) for name in
                                    (ATTACHMENT, '.' + ATTACHMENT + '.pending'))):
                         return {'phase': 'https-existing-configuration'}
-                    self._prove_previous(root, earlier, package, (active, earlier, facts))
+                    edge_package, edge_check = package, package_check
+                    if review['package'] != package['binding']:
+                        edge_package, edge_check = resources.enter_context(
+                            self._package(recovery_binding=review['package']))
+                        _require_compatible_local_edge(edge_package, package)
+                    self._prove_previous(root, earlier, edge_package, (active, earlier, facts))
+                    edge_check()
                     package_check()
                     pins.verify()
                     root.verify()
@@ -3888,6 +3916,23 @@ def held_public_edge(public, installation, verify_package, *, retain_installed=F
                 yield RetainedEdge(package, request, facts, trust, public, verify,
                                    key_sha256=key_sha, relay_plan=relay_plan, runtime=runtime)
                 verify()
+
+
+@contextmanager
+def held_enrollment_edge(reference, installation, origin, port, ingress, artifact_sha256, verify_package):
+    with (held_public_edge(reference, installation, verify_package,
+                          retain_installed=ingress == LOCAL_INGRESS) as public, ExitStack() as resources):
+        if verify_listener_route(public.request, origin, port) != ingress:
+            fail()
+        if public.package['binding']['packageSha256'] != artifact_sha256:
+            if ingress != LOCAL_INGRESS:
+                fail()
+            current, check = resources.enter_context(EdgeInstall(verify_package)._package())
+            if current['binding']['packageSha256'] != artifact_sha256:
+                fail()
+            _require_compatible_local_edge(public.package, current)
+            check()
+        yield public
 
 
 @contextmanager

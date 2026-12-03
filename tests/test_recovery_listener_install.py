@@ -701,7 +701,8 @@ class ListenerInstallTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.actor.apply(*arguments[:-1])
 
-    def paired_fixture(self, *, local=False, tailnet=False, initial=False, package_binding=None, runtime_switch=False):
+    def paired_fixture(self, *, local=False, tailnet=False, initial=False, package_binding=None, runtime_switch=False,
+                       retained_local=False):
         https = recovery_https_install
         edge = recovery_https_edge
         public = edge_fixtures.RecoveryEdgeTests()
@@ -750,6 +751,15 @@ class ListenerInstallTests(unittest.TestCase):
         operation.parent.chmod(0o700)
         package = {'launcher':str(self.release/'bin/orbis-sentinel'),
                    'binding':package_binding or {'packageSha256':'0'*64}}
+        if retained_local:
+            self.assertTrue(local)
+            files = {name: {'sha256': '1' * 64} for name in (*https.EDGE_PACKAGE_MEMBERS, *https.LOCAL_ENROLLMENT_MEMBERS)}
+            retained = {'files': files, 'version': '1.2.2', 'sha256': '3' * 64, 'sourceCommit': '4' * 40}
+            installed = {**retained, 'version': '1.2.3', 'sha256': '0' * 64, 'sourceCommit': '5' * 40}
+            current_package = {**package, 'producer': {'installation': installed},
+                               'binding': https._edge_package_binding(installed)}
+            package = {**package, 'producer': {'installation': retained}, 'binding': https._edge_package_binding(retained),
+                       'launcher': str(self.release.parent / retained['version'] / 'bin/orbis-sentinel')}
         if local or tailnet:
             request = {'installationId':installation,'operationId':gen,'profile':profile,
                        'root':str(self.provision.review['root']),'context':self.provision.review['context'],
@@ -825,7 +835,14 @@ class ListenerInstallTests(unittest.TestCase):
         self.start(mock.patch.object(https,'STATE',state_root))
         self.start(mock.patch.object(https,'UNIT_ROOT',self.units))
         if local:
-            self.start(mock.patch.object(https.EdgeInstall,'_package',side_effect=lambda **_: nullcontext((package,lambda:None))))
+            def held_package(*, recovery_binding=None):
+                if retained_local and recovery_binding is None:
+                    return nullcontext((current_package, lambda: None))
+                if retained_local and recovery_binding != package['binding']:
+                    raise ValueError('Unknown package')
+                return nullcontext((package, lambda: None))
+
+            self.start(mock.patch.object(https.EdgeInstall,'_package',side_effect=held_package))
         else:
             self.start(mock.patch.object(https,'held_public_edge',side_effect=held))
         self.start(mock.patch.object(recovery_backend_tls,'LISTENER_ROOT',self.base/'listener-pair'))
@@ -1136,6 +1153,22 @@ class ListenerInstallTests(unittest.TestCase):
             protected.close()
         installed['installationId'] = self.provision.plan['scope']['installationId'] = identity
         return identity
+
+    def test_current_worker_pairs_with_the_retained_signed_local_edge(self):
+        https = recovery_https_install
+        self._local_installation_identity()
+        arguments, journal, plan, _, _ = self.paired_fixture(local=True, initial=True, retained_local=True)
+        anchor = plan['transport']['origin']['publicEdge']
+        operation = https.STATE / 'operations' / anchor['generation']
+        original = {name: (operation / name).read_bytes() for name in ('approval.json', 'review.json', 'complete.json')}
+        self.assertNotEqual(decode(original['review.json'])['package']['packageSha256'],
+                            plan['runtime']['artifactSha256'])
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'], 'listener-verified')
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'], 'listener-verified')
+        review, receipt = self.receipt_review()
+        self.assertEqual(listener.read_setup_receipt(self.recovery, review), receipt)
+        self.assertEqual({name: (operation / name).read_bytes() for name in original}, original)
+        self.assertTrue((journal / 'intent.json').exists())
 
     def test_local_leaf_renewal_preserves_the_published_worker_and_browser_ca(self):
         https = recovery_https_install
@@ -1452,6 +1485,14 @@ class ListenerInstallTests(unittest.TestCase):
         self.write_private(receipt_path,encoded(receipt))
         with mock.patch.object(https,'_retained_runtime',side_effect=retained):
             self.assertEqual(check_runtime().launcher,target)
+            selected = https._edge_package_binding(new)
+            current_worker = {**plan, 'runtime': {**plan['runtime'], 'version': selected['version'],
+                              'artifactSha256': selected['packageSha256'], 'sourceCommit': selected['sourceCommit']}}
+            with closing(https.publisher._Pins()) as pins:
+                resumed = https._runtime_candidate(pins, marker, current_worker, old_binding, selected)
+                self.assertEqual(resumed.launcher, target)
+                current_worker['runtime']['sourceCommit'] = '0' * 40
+                self.assertIsNone(https._runtime_candidate(pins, marker, current_worker, old_binding, selected))
             profile = self.paired_listener_profile()
             profile['DropInPaths'] = str(listener_path)
             new_arguments = ('/usr/bin/python3','-I',target,*worker_args)

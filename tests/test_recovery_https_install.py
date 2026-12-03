@@ -820,6 +820,40 @@ class InstallerTests(unittest.TestCase):
             self.writer.export_ca(operation)
         self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
 
+    def test_unpaired_local_transport_resumes_after_a_compatible_signed_upgrade(self):
+        args = self.local_inputs()
+        receipt = self.writer.activate_local(*args)
+        operation = receipt['operationId']
+        approval = self.state / 'operations' / operation / 'approval.json'
+        original = approval.read_bytes()
+        members = install.LOCAL_ENROLLMENT_MEMBERS
+        inventory = {name: {'bytes': 10, 'sha256': 'a' * 64} for name in members}
+        retained = {**self.package, 'producer': {'installation': {'files': inventory}}}
+        current = {
+            **retained,
+            'binding': {**retained['binding'], 'version': '1.0.1', 'packageSha256': OTHER},
+        }
+
+        @contextmanager
+        def select(*, recovery_binding=None):
+            if recovery_binding == retained['binding']:
+                yield retained, self.check_package
+            elif recovery_binding is None:
+                yield current, self.check_package
+            else:
+                raise ValueError('Unverified package')
+
+        with mock.patch.object(self.writer, '_package', side_effect=select):
+            self.assertEqual(self.writer.activate_local(*args), receipt)
+            self.assertEqual(approval.read_bytes(), original)
+            self.assertEqual((self.state / 'active').resolve().name, operation)
+            incompatible = {**inventory, members[2]: {'bytes': 10, 'sha256': 'b' * 64}}
+            current['producer'] = {'installation': {'files': incompatible}}
+            with self.assertRaises(ValueError):
+                self.writer.activate_local(*args)
+
+        self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
+
     def test_default_local_activation_refuses_changed_installer_custody_or_review(self):
         selection, copy_sha = self.local_inputs()
         review = self.writer.prepare_local(selection, copy_sha)

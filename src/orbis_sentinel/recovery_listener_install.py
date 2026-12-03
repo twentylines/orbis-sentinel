@@ -747,8 +747,8 @@ class ListenerInstall:
 
     def apply_builtin(self, publication, publication_sha, worker_sha, port, review_sha, approval_sha, builtin):
         from .recovery_backend_tls import held_prepared_pair
-        from .recovery_https_install import (EdgeAttachment,STATE,_worker_identity,boot_identity,held_public_edge,
-                                             socket_identity,verify_listener_route)
+        from .recovery_https_install import (EdgeAttachment,STATE,_worker_identity,boot_identity,held_enrollment_edge,
+                                            socket_identity)
 
         if builtin is None or not all(hash_value(sha) for sha in (review_sha,approval_sha)):
             fail()
@@ -787,13 +787,10 @@ class ListenerInstall:
             pair = resources.enter_context(held_prepared_pair(plan,intent))
             edge_root = resources.enter_context(PrivateDirectory(STATE))
             fcntl.flock(edge_root.fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            public = resources.enter_context(held_public_edge(plan['transport']['origin']['publicEdge'],
-                                                              base['installationId'],self.verify_package))
+            public = resources.enter_context(held_enrollment_edge(
+                plan['transport']['origin']['publicEdge'], base['installationId'], plan['scope']['origin'], port,
+                plan['transport']['origin'].get('ingressMode'), plan['runtime']['artifactSha256'], self.verify_package))
             config = public.request['profile']
-            if (verify_listener_route(public.request, plan['scope']['origin'], port)
-                    != plan['transport']['origin'].get('ingressMode')
-                    or public.package['binding']['packageSha256'] != plan['runtime']['artifactSha256']):
-                fail()
             attachment = EdgeAttachment(pair.envelope(digest(encoded(config)),public.facts['certificateSha256']),public,edge_root)
             system = _edge_system()
 
@@ -1767,7 +1764,8 @@ def _outside_live(plan,intent,*,rotated=False):
                 fail()
         return
     with (held_prepared_pair(plan,intent) as pair,PrivateDirectory(STATE) as edge_root,
-          held_public_edge(reference,intent['installationId'],lambda:None) as public):
+          held_public_edge(reference,intent['installationId'],lambda:None,
+                           retain_installed=plan['transport']['origin'].get('ingressMode') == LOCAL_INGRESS) as public):
         if (verify_listener_route(public.request, plan['scope']['origin'], plan['listenPort'])
                 != plan['transport']['origin'].get('ingressMode')):
             fail()

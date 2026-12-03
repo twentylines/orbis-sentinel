@@ -48,7 +48,7 @@ def _document(body):
 @contextmanager
 def retained_origin(namespace, admission, product, source, operation, receipt_sha, *, verify_package):
     """Reopen exact Orbis 2A terminal under the already-held B/D1 Host scope."""
-    from .recovery_https_install import LOCAL_BIND, LOCAL_UPSTREAM_PORT, held_public_edge, verify_listener_route
+    from .recovery_https_install import LOCAL_BIND, LOCAL_UPSTREAM_PORT, held_enrollment_edge
     from .recovery_tailscale import FALLBACK_LOOPBACK
     from .recovery_worker_provision import _subdirectory
 
@@ -185,10 +185,9 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
         pinned_edge = review['edge']
         public = None
         if mode is not None:
-            public = resources.enter_context(held_public_edge(pinned_edge, scope['installationId'], verify_package))
-            if (verify_listener_route(public.request, origin, LOCAL_UPSTREAM_PORT) != mode
-                    or public.package['binding']['packageSha256'] != source['runtime']['artifactSha256']):
-                fail()
+            public = resources.enter_context(held_enrollment_edge(
+                pinned_edge, scope['installationId'], origin, LOCAL_UPSTREAM_PORT, mode,
+                source['runtime']['artifactSha256'], verify_package))
             public.probe()
         prepared_main = None
         if os.path.lexists(folder.path/'candidate.json'):
