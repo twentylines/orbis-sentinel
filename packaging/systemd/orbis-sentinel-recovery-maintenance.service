@@ -1,0 +1,39 @@
+[Unit]
+Description=Renew Orbis Sentinel recovery certificates
+After=orbis-sentinel-recovery-https.socket orbis-sentinel-recovery.service
+ConditionPathExists=/var/lib/orbis-sentinel/recovery-https/backend-attachment.json
+StartLimitIntervalSec=15min
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/false
+TimeoutStartSec=240s
+Restart=on-failure
+RestartSec=90s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/orbis-sentinel/recovery-https /etc/orbis-sentinel/recovery-backend /root/.local/state/orbis-sentinel/recovery-backend
+InaccessiblePaths=-/run/docker.sock
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+SocketBindDeny=any
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=96M
+TasksMax=8

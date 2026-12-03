@@ -21,7 +21,7 @@ from .bootstrap_source import PrivateDirectory, PrivateFile, decode, digest, enc
 from .bootstrap_source import (LISTENER_RECEIPT_FILE, BUILTIN_LISTENER_RECEIPT, PAIRED_TRANSPORT_SCHEMA,
                                PAIRED_TRANSPORT_FILE, listener_review_binding)
 from .recovery_config import RecoveryConfig, builtin_effective_profile
-from .recovery_https_edge import LOCAL_UPSTREAM_PORT, TAILSCALE_INGRESS, loopback_ingress
+from .recovery_https_edge import LOCAL_INGRESS, LOCAL_UPSTREAM_PORT, TAILSCALE_INGRESS, loopback_ingress
 from .recovery_sessions import _LISTENER_SETUP_STORE as STORE_BINDING
 from .recovery_worker import validate_capability
 from .recovery_worker_provision import WorkerProvision, _read, _subdirectory, require_retained_worker
@@ -1223,11 +1223,11 @@ def _attempt_name(value):
     return 'proof-'+str(value)
 
 
-def _read_attempt(journal, plan, intent, paired):
+def _read_attempt(journal, plan, intent, paired, *, historical=False):
     attempt = paired.get('attempt')
     with _subdirectory(journal,_attempt_name(attempt)) as scope:
         raw = _read(scope,'proof.json')
-        if (_attempt_arm(scope,intent,attempt) is None
+        if (_attempt_arm(scope,intent,attempt,historical=historical) is None
                 or _read(scope,'.proof.json.pending',optional=True) is not None or raw != encoded(paired)
                 or paired != _paired_body(plan,intent,paired['proof'],attempt)
                 or _read(scope,'bound.json') != encoded(_attempt_binding(intent,attempt))):
@@ -1241,7 +1241,7 @@ def _attempt_binding(intent, ordinal):
             'listener':intent['recovery']['process'],'edge':intent['edge'],'attempt':ordinal}
 
 
-def _attempt_arm(scope, intent, ordinal):
+def _attempt_arm(scope, intent, ordinal, *, historical=False):
     body = _read(scope,'arm.json',optional=True)
     pending = _read(scope,'.arm.json.pending',optional=True)
     if body is None and pending is None:
@@ -1251,7 +1251,7 @@ def _attempt_arm(scope, intent, ordinal):
     binding = _attempt_binding(intent,ordinal)
     value = _canonical(body if body is not None else pending)
     opened = value.get('openedMonotonicNs')
-    if (type(opened) is not int or not 0 < opened <= time.monotonic_ns()
+    if (type(opened) is not int or opened <= 0 or (not historical and opened > time.monotonic_ns())
             or value != {**binding,'openedMonotonicNs':opened}):
         fail()
     # The protected arm record becomes visible before the RPC may be sent.
@@ -1356,8 +1356,8 @@ def _builtin_plan_intent(plan, reviewed, approved):
 
 @contextmanager
 def _probe_edge(config, marker_body, *, live=False):
-    from .recovery_https_install import (ATTACHMENT,ATTACHMENTS,EdgeAttachment,SELECTED_ATTACH_SCHEMA,STATE,
-                                        _prior_link,held_public_edge,held_tailscale_public_edge,verify_listener_route)
+    from .recovery_https_install import (ATTACHMENT,ATTACHMENTS,EdgeAttachment,RENEWABLE_ATTACHMENTS,STATE,
+                                        _prior_link,held_public_edge,held_renewed_public_edge,verify_listener_route)
 
     marker = _canonical(marker_body)
     op = marker.get('operationId')
@@ -1373,9 +1373,10 @@ def _probe_edge(config, marker_body, *, live=False):
                 or packet['installationId'] != marker['installationId']):
             fail()
         marker_raw = _read(root,ATTACHMENT)
-        rotated = (_canonical(marker_raw).get('schema') == SELECTED_ATTACH_SCHEMA
+        rotated = (_canonical(marker_raw).get('schema') in RENEWABLE_ATTACHMENTS
                    and _prior_link(root) != reference['generation'])
-        hold = (held_tailscale_public_edge(reference,packet['installationId'],lambda:None,require_attachment=True)
+        hold = (held_renewed_public_edge(reference,packet['installationId'],lambda:None,
+                                        ingress=loopback_ingress(packet['origin']),require_attachment=True)
                 if rotated else held_public_edge(reference,packet['installationId'],lambda:None,retain_installed=True))
         with hold as edge:
             verify_listener_route(edge.request, config.data['origin'], config.data['listenPort'])
@@ -1503,26 +1504,40 @@ def _consumer_fence(namespace, review, setup_operation):
 
 
 def _assert_v2_public_files(plan,intent,pins):
-    from .recovery_https_install import (ATTACHMENT,ATTACHMENTS,ATTACH_DROPIN,ATTACH_SCHEMA,SELECTED_ATTACH_CREDENTIAL,
-                                        SELECTED_ATTACH_SCHEMA,SERVICE,STATE,UNIT_ROOT,_certificate_sha,_prior_link)
+    from .recovery_https_install import (ATTACHMENT,ATTACHMENTS,ATTACH_DROPIN,ATTACH_SCHEMA,BUNDLED_ATTACH_SCHEMA,
+                                        RENEWABLE_ATTACHMENTS,SERVICE,STATE,UNIT_ROOT,_certificate_sha,_effective_backend,
+                                        _adopted_runtime,_migrated_layout,_prior_link,_restored_layout,_restored_private_edge,_restored_runtime,_verify_backend_bundle,
+                                        _verify_selected_backend)
     reference = plan['transport']['origin']['publicEdge']
     op = plan['operationId']
     directory = STATE/ATTACHMENTS/op
     dropin = UNIT_ROOT/(SERVICE+'.d')/ATTACH_DROPIN
     packet = _read_fixed(pins,directory/'edge.json',0o600)
-    if (_read_fixed(pins,STATE/ATTACHMENT,0o600) != encoded(intent['attachment'])
+    attachment = _read_fixed(pins,STATE/ATTACHMENT,0o600)
+    if (attachment != encoded(intent['attachment'])
             or _read_fixed(pins,directory/'public.json',0o600) != encoded(reference)
-            or digest(packet) != intent['attachment']['edgeSha256']
-            or digest(_read_fixed(pins,dropin,0o644)) != intent['attachment']['dropinSha256']
-            or set(os.listdir(pins.directory(dropin.parent))) != {ATTACH_DROPIN}):
+            or digest(packet) != intent['attachment']['edgeSha256']):
         fail()
     info = _canonical(packet)
     origin = plan['scope']['origin']
     mode = loopback_ingress(origin)
     attachment_schema = intent['attachment'].get('schema')
     with PrivateDirectory(STATE) as edge:
-        rotated = _prior_link(edge) != reference['generation']
-        if ((rotated and (mode != TAILSCALE_INGRESS or attachment_schema != SELECTED_ATTACH_SCHEMA)) or any(
+        runtime = _adopted_runtime(edge,pins)
+        names = {ATTACH_DROPIN} if runtime is None else {ATTACH_DROPIN,runtime.edge_path.name}
+        if pins.children(dropin.parent,None) != names:
+            fail()
+        migration = _migrated_layout(edge,pins,attachment,info)
+        dropin_sha = intent['attachment']['dropinSha256'] if migration is None else migration['dropinSha256']
+        if digest(_read_fixed(pins,dropin,0o644)) != dropin_sha:
+            fail()
+        effective = _effective_backend(edge,pins,attachment,info,migration=migration)
+        restored = _restored_layout(edge,pins,attachment) or _restored_runtime(edge,pins,attachment)
+        rotated = (runtime is not None or migration is not None or restored or _prior_link(edge) != reference['generation'] or effective != info
+                   or _restored_private_edge(edge,pins,attachment,migration=migration))
+        if ((rotated and (mode not in (LOCAL_INGRESS,TAILSCALE_INGRESS)
+                         or runtime is None and migration is None and not restored
+                         and attachment_schema not in RENEWABLE_ATTACHMENTS)) or any(
                 os.path.lexists(edge.path/name) for name in ('.active.pending','writer-fence.json',
                     '.writer-fence.json.pending','.'+ATTACHMENT+'.pending'))):
             fail()
@@ -1532,11 +1547,13 @@ def _assert_v2_public_files(plan,intent,pins):
     issuer = STATE/'operations'/reference['generation']/'complete.json'
     public_record = _read_fixed(pins,issuer,0o600,maximum=65536)
     certificate = _canonical(public_record)
-    if attachment_schema == SELECTED_ATTACH_SCHEMA:
-        if (mode != TAILSCALE_INGRESS
-                or _read_fixed(pins,public_generation/SELECTED_ATTACH_CREDENTIAL,0o600) != packet
-                or _read_fixed(pins,public_generation/('.'+SELECTED_ATTACH_CREDENTIAL+'.pending'),0o600,optional=True) is not None):
+    if attachment_schema in RENEWABLE_ATTACHMENTS:
+        if mode not in (LOCAL_INGRESS,TAILSCALE_INGRESS):
             fail()
+        if attachment_schema == BUNDLED_ATTACH_SCHEMA:
+            _verify_backend_bundle(pins,public_generation,packet)
+        else:
+            _verify_selected_backend(pins,public_generation,attachment_schema,packet)
     elif attachment_schema != ATTACH_SCHEMA:
         fail()
     if mode is not None:
@@ -1572,8 +1589,8 @@ def _assert_v2_public_files(plan,intent,pins):
             or info['publicLeafSha256'] != reference['certificateSha256']
             or info['pairSha256'] != intent['pairSha256'] or info['markerSha256'] != plan['markerSha256']
             or info['pairId'] != plan['transport']['pairId'] or info['operationId'] != op
-            or type(info['notBeforeSec']) is not int or type(info['notAfterSec']) is not int
-            or not info['notBeforeSec'] <= now < info['notAfterSec']):
+            or type(effective['notBeforeSec']) is not int or type(effective['notAfterSec']) is not int
+            or not effective['notBeforeSec'] <= now < effective['notAfterSec']):
         fail()
     pins.verify()
     return dropin,rotated
@@ -1581,29 +1598,33 @@ def _assert_v2_public_files(plan,intent,pins):
 
 @contextmanager
 def _renewed_attachment(plan,intent):
-    from .recovery_https_install import (ATTACHMENTS,STATE,EdgeAttachment,held_tailscale_public_edge,
-                                        verify_listener_route)
+    from .recovery_https_install import (ATTACHMENTS,STATE,EdgeAttachment,held_renewed_public_edge,
+                                        verify_listener_route,_prior_link)
     reference = plan['transport']['origin']['publicEdge']
     op = plan['operationId']
+    ingress = loopback_ingress(plan['scope']['origin'])
     with (PrivateDirectory(STATE) as root,_subdirectory(root,ATTACHMENTS) as attachments,
-          _subdirectory(attachments,op) as directory,PrivateFile(directory,'edge.json',8192) as packet,
-          held_tailscale_public_edge(reference,intent['installationId'],lambda:None,require_attachment=True) as public):
-        attachment = EdgeAttachment(_canonical(packet.body),public,root,anchor=reference)
-        if (attachment.value() != intent['attachment']
-                or verify_listener_route(public.request,plan['scope']['origin'],plan['listenPort']) != TAILSCALE_INGRESS):
-            fail()
-        attachment.verify_files()
-        yield attachment
-        packet.verify()
-        attachment.verify_files()
+          _subdirectory(attachments,op) as directory,PrivateFile(directory,'edge.json',8192) as packet):
+        public_changed = _prior_link(root) != reference['generation']
+        with held_renewed_public_edge(reference,intent['installationId'],lambda:None,ingress=ingress,
+                                     require_attachment=public_changed) as public:
+            attachment = EdgeAttachment(_canonical(packet.body),public,root,anchor=reference)
+            if (attachment.value() != intent['attachment']
+                    or verify_listener_route(public.request,plan['scope']['origin'],plan['listenPort']) != ingress):
+                fail()
+            attachment.verify_files()
+            yield attachment
+            packet.verify()
+            attachment.verify_files()
 
 
 def _restricted_live(plan,intent,setup,dropin,*,rotated=False):
     from .recovery_bootstrap import _receiver_invocation
     from .recovery_https_install import SERVICE,boot_identity
     setup.verify()
-    if (setup.backend is None or setup.backend.pair_sha256 != intent['pairSha256']
-            or intent['recovery']['process'] != _receiver_invocation() or intent['boot'] != boot_identity()):
+    receiver,boot = _receiver_invocation(),boot_identity()
+    same_receiver = intent['recovery']['process'] == receiver and intent['boot'] == boot
+    if setup.backend is None or setup.backend.pair_sha256 != intent['pairSha256']:
         fail()
     if rotated:
         # Verify the live leaf without HTTP. This read can run inside the
@@ -1612,11 +1633,17 @@ def _restricted_live(plan,intent,setup,dropin,*,rotated=False):
         with _renewed_attachment(plan,intent) as attachment:
             edge = attachment.public
             system = _edge_system()
+            if not same_receiver and (not attachment.backend_changed()
+                    or _observe_root_listener(plan,intent,system)[0] != receiver):
+                fail()
             before = _reported_worker(system.loaded(edge.package,edge.request,socket_active=True,attachment=attachment))
             edge.probe()
-            if _reported_worker(system.loaded(edge.package,edge.request,socket_active=True,attachment=attachment)) != before:
+            if (_reported_worker(system.loaded(edge.package,edge.request,socket_active=True,attachment=attachment)) != before
+                    or _receiver_invocation() != receiver or boot_identity() != boot):
                 fail()
         return
+    if not same_receiver:
+        fail()
     names = ('LoadState','ActiveState','MainPID','InvocationID','DropInPaths','NeedDaemonReload')
     actual = _edge_system().show(SERVICE,names)
     expected = {'LoadState':'loaded','ActiveState':'active','MainPID':str(intent['edge']['pid']),
@@ -1626,17 +1653,54 @@ def _restricted_live(plan,intent,setup,dropin,*,rotated=False):
 
 
 def _root_listener_live(plan,intent):
-    from .recovery_https_install import socket_identity
+    process,socket = _observe_root_listener(plan,intent,_edge_system())
+    if (process,socket) != (intent['recovery']['process'],intent['listenerSocket']):
+        fail()
+
+
+def _observe_root_listener(plan,intent,system):
+    from .recovery_https_install import RUNTIME_ADOPTION,STATE,_adopted_runtime
+
+    with ExitStack() as stack:
+        pins = stack.enter_context(closing(publisher._Pins()))
+        adopted = None
+        if any(os.path.lexists(STATE/name) for name in (RUNTIME_ADOPTION,'.'+RUNTIME_ADOPTION+'.pending')):
+            root = stack.enter_context(PrivateDirectory(STATE))
+            adopted = _adopted_runtime(root,pins)
+        process = _observed_root_listener(plan,intent,system,adopted)
+        pins.verify()
+        return process
+
+
+def _approved_root_listener_profile(plan,intent,state,adopted):
     if plan.get('schema') != BUILTIN_PLAN:
         fail()
     arguments = ('/usr/bin/python3','-I',plan['launch'],'--recovery-profile',str(RECOVERY_CONFIG))
-    state = _edge_system().listener_profile()
+    effective = arguments if adopted is None else (*arguments[:2],adopted.launcher,*arguments[3:])
     observed = intent['recovery']
-    process = observed['process']
-    if (digest(encoded(builtin_effective_profile(state,arguments))) != observed['effectiveSha256']
-            or state['MainPID'] != str(process['pid'])
-            or state['InvocationID'] != process['invocationId']):
+    profile = builtin_effective_profile(state,effective)
+    approved = {**profile,'MainPID':str(observed['process']['pid']),'InvocationID':observed['process']['invocationId']}
+    if adopted is None:
+        originals = (approved,)
+    else:
+        prefix = '{ path=/usr/bin/python3 ; argv[]='
+        tail = ' ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }'
+        literal = '/usr/bin/python3 -I ${ORBIS_SENTINEL_RECOVERY_RUNTIME} --recovery-profile ${ORBIS_SENTINEL_RECOVERY_PROFILE}'
+        if (adopted.listener_plan_sha256 != digest(encoded(plan)) or profile['DropInPaths'] != str(adopted.listener_path)
+                or profile['ExecStart'] != prefix+' '.join(effective)+tail):
+            fail()
+        originals = tuple({**approved,'DropInPaths':'','ExecStart':prefix+argv+tail} for argv in (literal,' '.join(arguments)))
+    if not any(digest(encoded(candidate)) == observed['effectiveSha256'] for candidate in originals):
         fail()
+    return effective
+
+
+def _observed_root_listener(plan,intent,system,adopted):
+    from .recovery_https_install import socket_identity
+
+    state = system.listener_profile()
+    observed = intent['recovery']
+    arguments = _approved_root_listener_profile(plan,intent,state,adopted)
     path = PROC_ROOT/state['MainPID']
     fd = os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
     try:
@@ -1650,36 +1714,54 @@ def _root_listener_live(plan,intent):
         fields = take('stat',4096).rsplit(b') ',1)[-1].split()
         expected = b'\0'.join(os.fsencode(part) for part in arguments)+b'\0'
         executable = os.stat('exe',dir_fd=fd)
-        if (len(fields) < 20 or int(fields[19]) != process['startTicks']
-                or [executable.st_dev,executable.st_ino] != process['executableIdentity']
+        if (len(fields) < 20 or not fields[19].isdigit() or int(fields[19]) <= 0
+                or [executable.st_dev,executable.st_ino] != observed['process']['executableIdentity']
                 or take('cmdline',4096) != expected
                 or [item for item in take('environ',8192).split(b'\0') if item.startswith(b'INVOCATION_ID=')]
-                != [b'INVOCATION_ID='+process['invocationId'].encode('ascii')]
-                or socket_identity(process['pid'],'127.0.0.1',plan['listenPort']) != intent['listenerSocket']
+                != [b'INVOCATION_ID='+state['InvocationID'].encode('ascii')]
                 or not os.path.samestat(os.fstat(fd),path.stat())):
             fail()
+        port = socket_identity(state['MainPID'],'127.0.0.1',plan['listenPort'])
+        if system.listener_profile() != state:
+            fail()
+        process = {'pid':int(state['MainPID']),'invocationId':state['InvocationID'],'startTicks':int(fields[19]),
+                   'executableIdentity':[executable.st_dev,executable.st_ino]}
+        return process,port
     finally:
         os.close(fd)
 
 
 def _outside_live(plan,intent,*,rotated=False):
-    from .recovery_backend_tls import held_prepared_pair
+    from .recovery_backend_tls import GenerationReceipt, held_prepared_pair, held_successor_pair
     from .recovery_https_install import EdgeAttachment,STATE,boot_identity,held_public_edge,verify_listener_route
     reference = plan['transport']['origin']['publicEdge']
-    if intent['boot'] != boot_identity():
+    boot = boot_identity()
+    if not rotated and intent['boot'] != boot:
         fail()
     if rotated:
-        with held_prepared_pair(plan,intent) as pair, _renewed_attachment(plan,intent) as attachment:
+        with _renewed_attachment(plan,intent) as attachment, ExitStack() as held:
+            effective = attachment.effective
+            if effective == attachment.packet:
+                pair = held.enter_context(held_prepared_pair(plan,intent))
+            else:
+                receipt = GenerationReceipt(effective['generationId'],effective['materialSha256'])
+                pair = held.enter_context(held_successor_pair(plan,intent,receipt))
             public = attachment.public
             peer = pair.envelope(digest(encoded(public.request['profile'])),public.facts['certificateSha256'])
             system = _edge_system()
-            if encoded(peer) != attachment.credential():
+            backend_changed = attachment.backend_changed()
+            if encoded(peer) != attachment.credential() or (not backend_changed and intent['boot'] != boot):
                 fail()
+            receiver = _observe_root_listener(plan,intent,system) if backend_changed else None
             before = attachment.observe(system)
             attachment.prove_owner()
-            _root_listener_live(plan,intent)
+            if backend_changed:
+                if _observe_root_listener(plan,intent,system) != receiver:
+                    fail()
+            else:
+                _root_listener_live(plan,intent)
             pair.verify()
-            if attachment.observe(system) != before or intent['boot'] != boot_identity():
+            if attachment.observe(system) != before or boot != boot_identity():
                 fail()
         return
     with (held_prepared_pair(plan,intent) as pair,PrivateDirectory(STATE) as edge_root,
@@ -1698,6 +1780,8 @@ def _outside_live(plan,intent,*,rotated=False):
 
 
 def _read_builtin_terminal(root,namespace,journal,review,held,plan,*,setup,marker_sha):
+    from .recovery_https_install import boot_identity
+
     pinned,reviewed,approved,source = held
     if (plan['operationId'] != journal.path.name or any(plan[key] != value for key,value in _review_binding(review).items())
             or type(plan.get('transport')) is not dict):
@@ -1713,7 +1797,7 @@ def _read_builtin_terminal(root,namespace,journal,review,held,plan,*,setup,marke
         if (digest(paired_file.body) != intent['pairedSha256'] or _canonical(pinned.body) != result
                 or marker_sha is not None and marker_sha != result['markerSha256']):
             fail()
-        _read_attempt(journal,plan,intent,paired)
+        _read_attempt(journal,plan,intent,paired,historical=intent['boot'] != boot_identity())
         _validate_assets(result['assetSha256'])
         marker_body = _read_fixed(pins,SETUP_CONFIG,0o600)
         config = _read_fixed(pins,RECOVERY_CONFIG,0o600)

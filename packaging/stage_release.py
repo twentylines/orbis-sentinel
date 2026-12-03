@@ -48,6 +48,12 @@ RECOVERY_RENEWAL_MEMBERS = {
     "packaging/systemd/orbis-sentinel-recovery-renewal.service",
     "packaging/systemd/orbis-sentinel-recovery-renewal.timer",
 }
+RECOVERY_MAINTENANCE_COMMANDS = {"--maintain-recovery-certificates", "--enable-recovery-certificate-maintenance",
+                                 "--migrate-recovery-credential-layout"}
+RECOVERY_MAINTENANCE_MEMBERS = {
+    "packaging/systemd/orbis-sentinel-recovery-maintenance.service",
+    "packaging/systemd/orbis-sentinel-recovery-maintenance.timer",
+}
 RECOVERY_BACKEND_ENTRY = "src/orbis_sentinel/recovery_backend_tls.py"
 RECOVERY_BACKEND_MEMBERS = {
     RECOVERY_BACKEND_ENTRY,
@@ -264,7 +270,7 @@ def _scan(snapshot, sink=None):
                     if len(data) > 262144:
                         raise StageError("Runtime declaration exceeds its size bound")
                     known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND}
-                             | RECOVERY_TAILSCALE_COMMANDS)
+                             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS)
                     runtime_commands = frozenset(node.value for node in ast.walk(ast.parse(data))
                                                  if isinstance(node,ast.Constant) and isinstance(node.value,str)
                                                  and node.value in known)
@@ -321,6 +327,9 @@ def _manifest(files, value, initializer, version, *, runtime_https=False):
     if ((RECOVERY_RENEWAL_COMMAND in commands or RECOVERY_RENEWAL_MEMBERS.intersection(declared))
             and not (edge | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_RENEWAL_MEMBERS).issubset(declared)):
         raise StageError("Release has an incomplete Tailscale recovery renewal contract")
+    if ((RECOVERY_MAINTENANCE_COMMANDS.intersection(commands) or RECOVERY_MAINTENANCE_MEMBERS.intersection(declared))
+            and not (edge | RECOVERY_BACKEND_MEMBERS | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_MAINTENANCE_MEMBERS).issubset(declared)):
+        raise StageError("Release has an incomplete recovery certificate maintenance contract")
     versions = [node.value.value for node in ast.parse(initializer).body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)]
     if versions != [version]:
         raise StageError("Payload version does not match the manifest")

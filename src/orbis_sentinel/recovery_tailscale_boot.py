@@ -10,7 +10,7 @@ import subprocess
 from . import host_source_publication as publication, recovery_sessions
 from . import recovery_tailscale_units as units
 from .bootstrap_source import PrivateDirectory, digest, encoded, fail, hash_value
-from .recovery_https_install import EdgeSystem, SYSTEMCTL, _command
+from .recovery_https_install import EdgeSystem, SYSTEMCTL, _command, _replace_layout_file
 from .recovery_listener_install import _canonical, _make_protected_directory, _new_file, _read_fixed
 from .recovery_tailscale import held_policy_scope
 from .recovery_tailscale_install import ERRORS, IDENTITY, INTENT, INTENT_FILE, PENDING_INTENT, STAGE_NAME, RelayInstall, _artifact
@@ -51,37 +51,78 @@ def _owned(staged, installed):
 
 
 class RelayBoot(RelayInstall):
-    def schedule_renewal(self, package, verify):
-        templates = package.get('renewalTemplates')
-        if set(templates or {}) != set(units.RENEWAL_UNITS):
-            fail()
+    def schedule_renewal(self, package, verify, *, predecessor=None):
+        return self._schedule_timer(package,verify,maintenance=False,predecessor=predecessor)
+
+    def schedule_maintenance(self, package, verify, *, predecessor=None):
+        return self._schedule_timer(package,verify,maintenance=True,predecessor=predecessor)
+
+    @staticmethod
+    def _timer_service(package,service,maintenance):
         launcher = package['launcher']
-        service = templates[units.RENEWAL_SERVICE]
         placeholder = b'\nExecStart=/usr/bin/false\n'
         if not units.LAUNCHER.fullmatch(launcher) or service.count(placeholder) != 1:
             fail()
-        command = f'\nExecStart=/usr/bin/python3 -I -B {launcher} --renew-tailscale-recovery-https\n'
-        compiled = {**templates, units.RENEWAL_SERVICE: service.replace(placeholder, command.encode('ascii'))}
+        action = '--maintain-recovery-certificates' if maintenance else '--renew-tailscale-recovery-https'
+        command = f'/usr/bin/python3 -I -B {launcher} {action}'
+        return service.replace(placeholder,f'\nExecStart={command}\n'.encode('ascii')),command
+
+    def _schedule_timer(self, package, verify, *, maintenance, predecessor):
+        members = units.MAINTENANCE_UNITS if maintenance else units.RENEWAL_UNITS
+        service_name,timer = members
+        kind = 'maintenanceTemplates' if maintenance else 'renewalTemplates'
+        templates = package.get(kind)
+        if set(templates or {}) != set(members):
+            fail()
+        service,command = self._timer_service(package,templates[service_name],maintenance)
+        compiled = {**templates,service_name:service}
+        prior = None
+        if predecessor is not None and predecessor.get(kind) == templates:
+            previous = predecessor[kind]
+            # A coupled change to scheduling or sandbox policy requires its
+            # own migration. Here only the admitted executable may change.
+            prior,_ = self._timer_service(predecessor,previous[service_name],maintenance)
+        namespace = {'maintenance':True} if maintenance else {'renewal':True}
         with PrivateDirectory(self.state) as state:
             fcntl.flock(state.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.system._unit_namespace(installed=True, renewal=True)
+            self.system._unit_namespace(installed=True,**namespace)
+            replace = False
             with closing(publication._Pins()) as pins:
                 for name, body in compiled.items():
                     retained = _read_fixed(pins, self.directory / name, 0o644, optional=True)
                     pending = _read_fixed(pins, self.directory / ('.'+name+'.pending'), 0o644, optional=True)
-                    if (retained is not None and (retained != body or pending is not None)
+                    if name == service_name and prior is not None and prior != body and retained == prior:
+                        if pending is not None:
+                            fail()
+                        replace = True
+                    elif (retained is not None and (retained != body or pending is not None)
                             or pending is not None and pending != body):
                         fail()
                 verify()
                 state.verify()
                 pins.verify()
             for name, body in compiled.items():
-                _new_file(self.directory / name, body, 0o644)
+                if name != service_name or not replace:
+                    _new_file(self.directory / name, body, 0o644)
+                    continue
+
+                def authorize():
+                    verify()
+                    state.verify()
+                    existing = EdgeSystem._show(service_name,('ActiveState','MainPID'))
+                    if existing['ActiveState'] not in ('inactive','failed') or existing['MainPID'] != '0':
+                        fail()
+
+                authorize()
+                staged = self.directory/('.'+name+'-runtime-'+digest(body))
+                _new_file(staged,body,0o644)
+                _replace_layout_file(staged,self.directory/name,0o644,body,prior,authorize)
             self.system.reload()
-            self._observe_renewal()
-            _command(SYSTEMCTL, 'enable', '--now', units.RENEWAL_TIMER)
-            self._observe_renewal(active=True)
-            self.system._unit_namespace(installed=True, renewal=True)
+            effective = command if predecessor is not None else None
+            self._observe_timer(members,command=effective)
+            _command(SYSTEMCTL,'enable','--now',timer)
+            self._observe_timer(members,active=True,command=effective)
+            self.system._unit_namespace(installed=True,**namespace)
             with closing(publication._Pins()) as pins:
                 for name, body in compiled.items():
                     if _read_fixed(pins, self.directory / name, 0o644) != body:
@@ -90,16 +131,22 @@ class RelayBoot(RelayInstall):
             state.verify()
             verify()
 
-    def _observe_renewal(self, *, active=False):
+    def _observe_timer(self, members, *, active=False, command=None):
         fields = ('LoadState', 'Names', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'Transient')
-        for name in units.RENEWAL_UNITS:
+        for name in members:
             if EdgeSystem._show(name, fields) != {
                     'LoadState': 'loaded', 'Names': name, 'FragmentPath': str(self.directory/name),
                     'DropInPaths': '', 'NeedDaemonReload': 'no', 'Transient': 'no'}:
                 fail()
-        if active and EdgeSystem._show(units.RENEWAL_TIMER, ('ActiveState', 'UnitFileState')) != {
+        if active and EdgeSystem._show(members[1],('ActiveState','UnitFileState')) != {
                 'ActiveState': 'active', 'UnitFileState': 'enabled'}:
             fail()
+        if command is not None:
+            report = EdgeSystem._show(members[0],('ExecStart',))['ExecStart']
+            if not re.fullmatch(re.escape('{ path=/usr/bin/python3 ; argv[]='+command+' ; ignore_errors=no')
+                    + r'(?: ; start_time=\[[^;{}\r\n]*\] ; stop_time=\[[^;{}\r\n]*\] ; pid=[0-9]+'
+                    + r' ; code=[^;{}\r\n]+ ; status=[^;{}\r\n]+)? \}',report):
+                fail()
 
     @contextmanager
     def _held_relay(self, plan_body, binding, verify):

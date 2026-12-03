@@ -1,0 +1,12 @@
+[Unit]
+Description=Check Orbis Sentinel recovery certificates daily
+
+[Timer]
+OnBootSec=20min
+OnCalendar=daily
+RandomizedDelaySec=45min
+Persistent=yes
+Unit=orbis-sentinel-recovery-maintenance.service
+
+[Install]
+WantedBy=timers.target

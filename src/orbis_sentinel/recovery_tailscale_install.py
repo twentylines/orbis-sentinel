@@ -44,7 +44,7 @@ class RelaySystem:
     def __init__(self, directory=UNIT_ROOT):
         self.directory = directory
 
-    def _unit_namespace(self, *, installed, boot=False, renewal=False):
+    def _unit_namespace(self, *, installed, boot=False, renewal=False, maintenance=False):
         raw = _command(SYSTEMCTL, 'show', '--no-pager', '--property=UnitPath', '--value').decode('ascii')
         paths = raw.split()
         if (not 0 < len(paths) <= 32 or any(not UNIT_PATH.fullmatch(path) or '..' in Path(path).parts
@@ -52,7 +52,8 @@ class RelaySystem:
                 or str(self.directory) not in paths):
             fail()
         stem = units.SERVICE.split('@')[0] + '@'
-        names = units.RENEWAL_UNITS if renewal else (units.BOOT,) if boot else units.NAMES
+        names = (units.MAINTENANCE_UNITS if maintenance else units.RENEWAL_UNITS if renewal
+                 else (units.BOOT,) if boot else units.NAMES)
         for directory in {Path(path).resolve() for path in paths}:
             try:
                 children = os.scandir(directory)
@@ -63,7 +64,7 @@ class RelaySystem:
                     name = entry.name
                     if index >= 8192:
                         fail()
-                    if boot or renewal:
+                    if boot or renewal or maintenance:
                         selected = name in names or name.endswith('.d') and name[:-2] in names
                     else:
                         selected = (name in names or name == units.SOCKET + '.d'

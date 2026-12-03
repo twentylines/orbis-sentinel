@@ -117,6 +117,84 @@ class BootTests(TestCase):
             self.assertEqual((self.directory/name).read_bytes(), body)
         self.assertEqual(self.fallback.read_bytes(), b'unchanged HTTPS')
 
+    def test_maintenance_timer_keeps_provider_units_and_writes_only_the_signed_pair(self):
+        members = {name:(SOURCE/'packaging/systemd'/name).read_bytes() for name in units.MAINTENANCE_UNITS}
+        package = {'maintenanceTemplates':members,'launcher':LAUNCHER}
+        legacy = self.directory/units.RENEWAL_TIMER
+        legacy.write_bytes(b'existing provider timer')
+        timer = self.directory/units.MAINTENANCE_TIMER
+        service = self.directory/units.MAINTENANCE_SERVICE
+        timer.write_bytes(b'foreign maintenance timer')
+        with mock.patch.object(boot,'_command') as command,self.assertRaises(ValueError):
+            self.writer.schedule_maintenance(package,self.verify)
+        command.assert_not_called()
+        self.assertFalse(service.exists())
+        timer.unlink()
+
+        def observed(name,fields):
+            if 'ActiveState' in fields:
+                self.assertEqual(name,units.MAINTENANCE_TIMER)
+                return {'ActiveState':'active','UnitFileState':'enabled'}
+            return {'LoadState':'loaded','Names':name,'FragmentPath':str(self.directory/name),
+                    'DropInPaths':'','NeedDaemonReload':'no','Transient':'no'}
+
+        with (mock.patch.object(boot.EdgeSystem,'_show',side_effect=observed),
+              mock.patch.object(boot,'_command') as command):
+            self.writer.schedule_maintenance(package,self.verify)
+        self.assertEqual(legacy.read_bytes(),b'existing provider timer')
+        self.assertEqual(timer.read_bytes(),members[units.MAINTENANCE_TIMER])
+        body = service.read_text()
+        self.assertIn(f'ExecStart=/usr/bin/python3 -I -B {LAUNCHER} --maintain-recovery-certificates\n',body)
+        self.assertIn('IPAddressAllow=localhost\n',body)
+        self.assertIn('InaccessiblePaths=-/run/docker.sock\n',body)
+        self.assertIn('ReadWritePaths=/var/lib/orbis-sentinel/recovery-https /etc/orbis-sentinel/recovery-backend '
+                      '/root/.local/state/orbis-sentinel/recovery-backend\n',body)
+        self.system._unit_namespace.assert_called_with(installed=True,maintenance=True)
+        command.assert_called_once_with(boot.SYSTEMCTL,'enable','--now',units.MAINTENANCE_TIMER)
+        self.assertEqual(self.system.events,['reload'])
+
+    def test_provider_timer_handover_replaces_only_the_exact_inactive_service(self):
+        members = {name:(SOURCE/'packaging/systemd'/name).read_bytes() for name in units.RENEWAL_UNITS}
+        original = {'renewalTemplates':members,'launcher':LAUNCHER}
+        selected = {**original,'launcher':'/opt/orbis-sentinel/releases/9.0.0/bin/orbis-sentinel'}
+        service = self.directory/units.RENEWAL_SERVICE
+        timer = self.directory/units.RENEWAL_TIMER
+        old,_ = self.writer._timer_service(original,members[units.RENEWAL_SERVICE],False)
+        new,launcher = self.writer._timer_service(selected,members[units.RENEWAL_SERVICE],False)
+        timer.write_bytes(members[units.RENEWAL_TIMER])
+        timer.chmod(0o644)
+        identity = timer.stat()
+        inactive = False
+
+        def observed(name,fields):
+            if fields == ('ActiveState','MainPID'):
+                return {'ActiveState':'inactive' if inactive else 'activating','MainPID':'0' if inactive else '213'}
+            if fields == ('ExecStart',):
+                path = launcher if service.read_bytes() == new else '/usr/bin/false'
+                return {'ExecStart':f'{{ path=/usr/bin/python3 ; argv[]={path} ; ignore_errors=no }}'}
+            if 'ActiveState' in fields:
+                return {'ActiveState':'active','UnitFileState':'enabled'}
+            return {'LoadState':'loaded','Names':name,'FragmentPath':str(self.directory/name),
+                    'DropInPaths':'','NeedDaemonReload':'no','Transient':'no'}
+
+        with (mock.patch.object(boot.EdgeSystem,'_show',side_effect=observed),
+              mock.patch.object(boot,'_command') as command):
+            service.write_bytes(old.replace(b'ProtectHome=yes',b'ProtectHome=no'))
+            service.chmod(0o644)
+            with self.assertRaises(ValueError):
+                self.writer.schedule_renewal(selected,self.verify,predecessor=original)
+            service.write_bytes(old)
+            with self.assertRaises(ValueError):
+                self.writer.schedule_renewal(selected,self.verify,predecessor=original)
+            command.assert_not_called()
+            self.assertEqual(service.read_bytes(),old)
+            inactive = True
+            self.writer.schedule_renewal(selected,self.verify,predecessor=original)
+            self.writer.schedule_renewal(selected,self.verify,predecessor=original)
+        self.assertEqual(service.read_bytes(),new)
+        self.assertEqual(timer.read_bytes(),members[units.RENEWAL_TIMER])
+        self.assertTrue(os.path.samestat(identity,timer.stat()))
+
     def test_boot_policy_denial_keeps_units_and_prevents_start_until_retry(self):
         self.enable()
         self.system.events.clear()

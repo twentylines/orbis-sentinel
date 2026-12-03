@@ -50,6 +50,10 @@ The units in `packaging/systemd` run the local service as an unprivileged dynami
 
 Keep the existing Orbis host service enabled. These units provide status and telemetry only; they do not enroll Orbis, expose a browser interface or grant privileged recovery access.
 
+### Local recovery certificates
+
+The guided Orbis installer can configure the default `https://localhost:9443` transport under verified installer and Host copy custody. Sentinel uses a localhost-only certificate authority and retains the exact approval and certificate generation across retries. The administrator trusts the exported installation CA on the recovery browser and completes recovery worker approval and emergency-key enrollment before signing in.
+
 ### Tailscale recovery certificates
 
 A compatible Orbis installer can prepare the first Tailscale recovery HTTPS review from `/etc/orbis-sentinel/recovery-tailscale-https/provisioning.json`. This Root-owned directory uses mode `0700` and the provisioning document uses mode `0600`. The document uses schema `orbis.sentinel-recovery-tailscale-https-provisioning.v1` and contains the exact HTTPS `origin`, `tailnet`, `nodeId`, `tag`, and private `relayPort` for the dedicated node. The origin includes its port and uses the node's fully qualified MagicDNS name. Sentinel checks the verified installer selection, the live Dashboard listeners and the native recovery node before staging the review. Existing recovery endpoints are preserved.
@@ -63,6 +67,8 @@ For a reviewed renewal, use a new operation referencing the selected certificate
 Enabling persistent recovery for a dedicated native node also installs the Sentinel renewal timer. The daily check renews a published attachment when its certificate has 30 days or less remaining. It uses the same reviewed node and route and waits if the provider still offers the installed leaf. An interrupted rotation resumes from protected state on the next invocation. After a confirmed rollback, a later UTC day can retry the same eligible certificate. The installed Root command `--renew-tailscale-recovery-https` runs the same check on demand.
 
 An approved recovery route and renewal timer use their retained signed Sentinel package during telemetry collector upgrades. Preserve the release directory named in the recovery units and the corresponding protected activation records. Run on-demand renewal with the launcher named in the installed renewal service. Changing the package that owns recovery requires a separate review of the recovery worker and transport.
+
+For an enrolled recovery edge on a compatible signed runtime, `--migrate-recovery-credential-layout` moves the existing TLS credentials into the bundled layout. The operation keeps the original approval, HTTPS address, and emergency key. Rerun the command after an interruption to reconcile the same cutover. If verification fails, Sentinel restores the old drop-in and checks its recovery route before reporting rollback. The guided installer can run this check before enabling certificate maintenance.
 
 ### Optional host progress bridge
 

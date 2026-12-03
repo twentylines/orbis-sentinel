@@ -362,6 +362,13 @@ class ListenerInstallTests(unittest.TestCase):
     def paired_listener_profile(self):
         profile = self.effective(self.unit.name,effective_recovery=True)
         profile.pop('UnitFileState')
+        runtime = getattr(self,'fixture_listener_runtime',None)
+        if runtime is not None:
+            path,launcher = runtime
+            command = f'{launcher} --recovery-profile {self.config}'
+            profile['ExecStart'] = profile['ExecStart'].replace(
+                '${ORBIS_SENTINEL_RECOVERY_RUNTIME} --recovery-profile ${ORBIS_SENTINEL_RECOVERY_PROFILE}',command)
+            profile['DropInPaths'] = str(path)
         start, pid = ('[n/a]', '0') if getattr(self,'listener_status_reset',False) else (
             '[Fri 2026-11-20 05:20:59 UTC]', str(self.process['pid']))
         profile['ExecStart'] = (profile['ExecStart'][:-2] + f' ; start_time={start} ; stop_time=[n/a] ; pid={pid}'
@@ -547,7 +554,7 @@ class ListenerInstallTests(unittest.TestCase):
         p = self.provision
         operation = '8'*64
         root = Path(p.review['root'])
-        root.mkdir(mode=0o700)
+        root.mkdir(mode=0o700, exist_ok=True)
         env = f'KEEP_EXACT_PRIOR_BYTES=yes\nORBIS_SENTINEL_RECOVERY_ORIGIN={self.origin}\n'.encode('ascii')
         self.write_private(root/'.env',env)
         definition = '4'*64
@@ -694,7 +701,7 @@ class ListenerInstallTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.actor.apply(*arguments[:-1])
 
-    def paired_fixture(self, *, local=False, tailnet=False, initial=False):
+    def paired_fixture(self, *, local=False, tailnet=False, initial=False, package_binding=None, runtime_switch=False):
         https = recovery_https_install
         edge = recovery_https_edge
         public = edge_fixtures.RecoveryEdgeTests()
@@ -741,7 +748,8 @@ class ListenerInstallTests(unittest.TestCase):
         operation = state_root/'operations'/gen
         operation.mkdir(mode=0o700,parents=True)
         operation.parent.chmod(0o700)
-        package = {'launcher':str(self.release/'bin/orbis-sentinel'),'binding':{'packageSha256':'0'*64}}
+        package = {'launcher':str(self.release/'bin/orbis-sentinel'),
+                   'binding':package_binding or {'packageSha256':'0'*64}}
         if local or tailnet:
             request = {'installationId':installation,'operationId':gen,'profile':profile,
                        'root':str(self.provision.review['root']),'context':self.provision.review['context'],
@@ -817,7 +825,7 @@ class ListenerInstallTests(unittest.TestCase):
         self.start(mock.patch.object(https,'STATE',state_root))
         self.start(mock.patch.object(https,'UNIT_ROOT',self.units))
         if local:
-            self.start(mock.patch.object(https.EdgeInstall,'_package',side_effect=lambda: nullcontext((package,lambda:None))))
+            self.start(mock.patch.object(https.EdgeInstall,'_package',side_effect=lambda **_: nullcontext((package,lambda:None))))
         else:
             self.start(mock.patch.object(https,'held_public_edge',side_effect=held))
         self.start(mock.patch.object(recovery_backend_tls,'LISTENER_ROOT',self.base/'listener-pair'))
@@ -846,9 +854,9 @@ class ListenerInstallTests(unittest.TestCase):
         after = [712,'c'*32,120]
         restored = [713,'d'*32,130]
         state = {'worker':before,'ready':True,'dropinLoaded':False}
+        state['runningLauncher'] = package['launcher']
         self.edge_state = state
         self.expected_attached_edge = after
-        context = edge.server_context(str(public.chain),str(public.key),urlsplit(self.origin).hostname)
         actions = []
         active = []
 
@@ -866,18 +874,19 @@ class ListenerInstallTests(unittest.TestCase):
             stop_edge()
             resources = ExitStack()
             backend = None
+            state['loadedCredentialSha256'] = None
+            certificate_path = state_root/'active'/'chain.pem' if local else public.chain
+            key_path = state_root/'active'/'key.pem' if local else public.key
+            context = edge.server_context(str(certificate_path),str(key_path),urlsplit(self.origin).hostname)
             if pairing:
-                credentials = self.base/'loaded-edge-creds'
-                credentials.mkdir(mode=0o700)
+                credentials = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=self.base,prefix='loaded-edge-creds-')))
                 dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
-                sources = [line.split(':',1)[1] for line in dropin.read_text().splitlines()
-                           if line.startswith('LoadCredential='+edge.BACKEND_FILES[0]+':')]
-                self.assertEqual(len(sources),1)
-                packet_path = Path(sources[0])
-                packet = decode(packet_path.read_bytes())
-                authority = recovery_backend_tls.AUTHORITY_ROOT/packet['pairId']
-                values = (profile_bytes,chain,public.key.read_bytes(),packet_path.read_bytes(),
-                          *((authority/name).read_bytes() for name in ('ca.pem','client.pem','client-key.pem')))
+                sources = dict(line.removeprefix('LoadCredential=').split(':',1)
+                               for line in dropin.read_text().splitlines() if line.startswith('LoadCredential='))
+                self.assertEqual(set(sources),set(edge.BACKEND_FILES))
+                values = (profile_bytes,certificate_path.read_bytes(),key_path.read_bytes(),
+                          *(Path(sources[name]).read_bytes() for name in edge.BACKEND_FILES))
+                state['loadedCredentialSha256'] = tuple(digest(body) for body in values[len(edge.TRUST_FILES):])
                 for name,body in zip((*edge.TRUST_FILES,*edge.BACKEND_FILES),values):
                     self.write_private(credentials/name,body)
                     (credentials/name).chmod(0o400)
@@ -909,6 +918,12 @@ class ListenerInstallTests(unittest.TestCase):
                     'InvocationID':invocation,'startTicks':ticks}
 
         original_command = https._command
+        def runtime_override(name):
+            path = self.units/(name+'.d')/https.RUNTIME_DROPIN
+            if not path.exists():
+                return None
+            return path,path.read_text().splitlines()[2].split()[2]
+
         def command(program,*call,**options):
             if program != https.SYSTEMCTL:
                 return original_command(program,*call,**options)
@@ -922,9 +937,32 @@ class ListenerInstallTests(unittest.TestCase):
             if call[0] == 'daemon-reload':
                 state['dropinLoaded'] = active_dropin.exists()
                 self.listener_status_reset = True
+                if runtime_switch:
+                    self.fixture_listener_runtime = runtime_override(self.unit.name)
+                    state['configuredRuntime'] = runtime_override(https.SERVICE)
             if call[0] in ('restart','start'):
+                if runtime_switch and call[1] == self.unit.name:
+                    selected = self.fixture_listener_runtime
+                    launch = package['launcher'] if selected is None else selected[1]
+                    self.process['startTicks'] += 1
+                    self.process['invocationId'] = f"{self.process['startTicks']:032x}"
+                    (record/'cmdline').write_bytes(b'\0'.join(os.fsencode(item) for item in (
+                        '/usr/bin/python3','-I',launch,'--recovery-profile',self.config))+b'\0')
+                    (record/'environ').write_bytes(b'INVOCATION_ID='+self.process['invocationId'].encode('ascii')+b'\0')
+                    (record/'stat').write_bytes(b'1 (fixture) '+b'0 '*19+str(self.process['startTicks']).encode('ascii'))
+                    if getattr(self,'listener_restart_lost',False):
+                        self.listener_restart_lost = False
+                        raise OSError('Fixture lost the successful listener restart reply')
+                    return b''
                 self.assertEqual(call[1],https.SERVICE)
-                state['worker'] = after if active_dropin.exists() else restored
+                if runtime_switch:
+                    selected = runtime_override(https.SERVICE)
+                    state['runningLauncher'] = package['launcher'] if selected is None else selected[1]
+                if runtime_switch or getattr(self, 'rotating_local_leaf', False):
+                    pid, _, ticks = state['worker']
+                    state['worker'] = [pid+1, f'{pid+1:032x}', ticks+1]
+                else:
+                    state['worker'] = after if active_dropin.exists() else restored
                 state['ready'] = False
                 start_edge(pairing=active_dropin.exists())
                 if getattr(self,'edge_restart_lost',False):
@@ -939,6 +977,9 @@ class ListenerInstallTests(unittest.TestCase):
             values = {'LoadState':'loaded','ActiveState':'active','MainPID':str(pid),'InvocationID':invocation,
                       'DropInPaths':str(dropin) if state['dropinLoaded'] else '',
                       'NeedDaemonReload':'no' if state['dropinLoaded']==dropin.exists() else 'yes'}
+            selected = state.get('configuredRuntime')
+            if selected is not None:
+                values['DropInPaths'] += ' '+str(selected[0])
             if getattr(self,'foreign_edge_dropin',False):
                 values['DropInPaths'] = '/foreign/override.conf'
             return {key:values[key] for key in fields}
@@ -949,9 +990,11 @@ class ListenerInstallTests(unittest.TestCase):
             if getattr(self,'crossed_edge_base',False):
                 raise ValueError('Fixture edge base bytes changed')
 
-        def worker_identity(value,_):
+        def worker_identity(value,launcher):
             if not state['ready']:
                 raise ValueError('Fixture PID 1 reported active before Python exec')
+            if runtime_switch and state['runningLauncher'] != launcher:
+                raise ValueError('Fixture worker has a different running launcher')
             return value['MainPID'],value['InvocationID'],str(value['startTicks'])
 
         original_fingerprint = https._wire_fingerprint
@@ -972,6 +1015,8 @@ class ListenerInstallTests(unittest.TestCase):
             self.assertEqual(attachment is not None,state['dropinLoaded'])
             if getattr(self,'edge_start_fault',None)=='missing-credentials':
                 raise FileNotFoundError('Fixture PID 1 credential load absent')
+            if attachment is not None and state['loadedCredentialSha256'] != https._backend_hashes(attachment.credential()):
+                raise ValueError('Fixture PID 1 still has the previous credential set')
 
         self.start(mock.patch.object(listener,'_edge_system',return_value=SimpleNamespace(
             loaded=loaded,show=show,verify_files=verify_edge_base,listener_profile=https.EdgeSystem().listener_profile,
@@ -1079,6 +1124,636 @@ class ListenerInstallTests(unittest.TestCase):
         review, receipt = self.receipt_review()
         self.assertEqual(listener.read_setup_receipt(self.recovery, review), receipt)
 
+    def _local_installation_identity(self):
+        installed = self.provision.review
+        directory = Path(installed['root'])
+        directory.mkdir(mode=0o700, exist_ok=True)
+        protected = recovery_https_install._InstallationDirectory(directory)
+        try:
+            identity = digest(encoded({**{key: installed[key] for key in ('root', 'context', 'daemon')},
+                                       'rootIdentity': protected.identity}))
+        finally:
+            protected.close()
+        installed['installationId'] = self.provision.plan['scope']['installationId'] = identity
+        return identity
+
+    def test_local_leaf_renewal_preserves_the_published_worker_and_browser_ca(self):
+        https = recovery_https_install
+        original_issue = https._issue
+        self._local_installation_identity()
+
+        def issue_short_leaf(*args):
+            original_ssl = https._ssl
+
+            def short_validity(*command, **kwargs):
+                if '-days' in command:
+                    index = command.index('-days') + 1
+                    command = (*command[:index], '20', *command[index+1:])
+                return original_ssl(*command, **kwargs)
+
+            with mock.patch.object(https, '_ssl', side_effect=short_validity):
+                return original_issue(*args)
+
+        with mock.patch.object(https, '_issue', side_effect=issue_short_leaf):
+            arguments, _, plan, _, actions = self.paired_fixture(local=True, initial=True)
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'], 'listener-verified')
+        review, receipt = self.receipt_review()
+        anchor = plan['transport']['origin']['publicEdge']
+        attachment = (https.STATE/https.ATTACHMENT).read_bytes()
+        self.assertEqual(decode(attachment)['schema'], https.BUNDLED_ATTACH_SCHEMA)
+        selected = https.STATE/'active'/https.BACKEND_SELECTOR
+        original_roles = tuple((selected/name).read_bytes() for name in https.BACKEND_FILES[1:])
+        original_bundle = selected.resolve()
+        marker = self.marker.read_bytes()
+        writer = https.EdgeInstall(lambda: None, system=listener._edge_system())
+        ca = writer.export_ca(anchor['generation'])
+        self.rotating_local_leaf = True
+        self.edge_restart_lost = True
+        binding = '.'.join((plan['scope']['installationId'], plan['markerSha256'], decode(attachment)['pairSha256']))
+
+        def authorized(origin, supplied, peer):
+            self.assertEqual((origin, supplied), (https.LOCAL_ORIGIN, binding))
+            self.assertEqual(peer.pair_sha256, decode(attachment)['pairSha256'])
+
+        with (mock.patch.object(https, '_local_installation', side_effect=AssertionError('Docker custody reread')),
+              mock.patch.object(recovery_sessions.RecoverySessions, 'check_local_edge_publication', side_effect=authorized) as owner):
+            with self.assertRaisesRegex(OSError, 'lost the successful edge restart'):
+                writer.renew_local()
+            candidate = https.STATE/https.LOCAL_RENEWAL/'candidate.json'
+            approved = candidate.read_bytes()
+            with PrivateDirectory(https.STATE) as root:
+                self.assertEqual(https._local_renewal_predecessor(root, https._prior_link(root)),
+                                 (anchor['generation'], anchor['receiptSha256']))
+                self.write_private(candidate, encoded({**decode(approved), 'renewalDay': True}))
+                with self.assertRaises(ValueError):
+                    https._local_renewal_predecessor(root, https._prior_link(root))
+                self.write_private(candidate, approved)
+            result = writer.renew_local()
+            self.assertEqual(result['phase'], 'https-transport-verified')
+            self.assertEqual(writer.renew_local()['phase'], 'https-renewal-not-due')
+            self.assertEqual(listener.read_setup_receipt(self.recovery, review), receipt)
+            self.assertGreater(owner.call_count, 0)
+        self.assertEqual(actions.count(('restart', https.SERVICE)), 2)
+        self.assertEqual((https.STATE/https.ATTACHMENT).read_bytes(), attachment)
+        self.assertEqual(self.marker.read_bytes(), marker)
+        exported = writer.export_ca(anchor['generation'])
+        self.assertEqual(exported['caCertificateSha256'], ca['caCertificateSha256'])
+        self.assertEqual(exported['receiptSha256'], result['receiptSha256'])
+        self.assertFalse(candidate.exists())
+        self.assertNotEqual(https._certificate_sha((https.STATE/'active'/'chain.pem').read_bytes()),
+                            anchor['certificateSha256'])
+        self.assertNotEqual(selected.resolve(),original_bundle)
+        self.assertEqual(tuple((selected/name).read_bytes() for name in https.BACKEND_FILES[1:]),original_roles)
+        with closing(http.client.HTTPSConnection('localhost', 9443, context=self.public_edge_fixture.context, timeout=3)) as client:
+            client.request('GET', recovery_gateway.BASE + '/')
+            with client.getresponse() as reply:
+                self.assertEqual(reply.status, 200)
+                self.assertTrue(listener._binding_cookie(reply.getheaders()))
+
+    def _apply_legacy_attachment(self,arguments):
+        https = recovery_https_install
+        original = https.EdgeAttachment.__init__
+
+        def legacy_layout(attachment,*args,**kwargs):
+            original(attachment,*args,**kwargs)
+            if not (https.STATE/https.ATTACHMENT).exists():
+                attachment.schema = attachment.layout = https.SELECTED_ATTACH_SCHEMA
+
+        with mock.patch.object(https.EdgeAttachment,'__init__',legacy_layout):
+            self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+
+    def _signed_recovery_packages(self,*,extra=()):
+        https = recovery_https_install
+        files = {member:{'sha256':'1'*64} for member in https.EDGE_PACKAGE_MEMBERS}
+        files[https.LISTENER_UNIT_MEMBER] = {'sha256':digest(self.unit_bytes)}
+        old = {'version':self.release.name,'sha256':'0'*64,'sourceCommit':'2'*40,'files':files}
+        new = {**old,'version':'9.0.0','sha256':'3'*64,'sourceCommit':'4'*40}
+        older = {**old,'version':'0.1.0','sha256':'5'*64}
+        packages = {entry['sha256']:entry for entry in (old,new,older,*extra)}
+
+        def retained(_pins,binding,*,require_launcher=False):
+            entry = packages.get(binding.get('packageSha256'))
+            return {'installation':entry} if entry and binding == https._edge_package_binding(entry) else None
+
+        return old,new,older,retained
+
+    def _live_runtime_switch(self,*,legacy_layout=False):
+        https = recovery_https_install
+        self._local_installation_identity()
+        old,new,_,_ = self._signed_recovery_packages()
+        successors = tuple({**new,'version':f'{version}.0.0','sha256':format(version,'x')*64} for version in (10,11,12))
+        _,_,_,retained = self._signed_recovery_packages(extra=successors)
+        binding = https._edge_package_binding(old)
+        arguments,journal,plan,_,actions = self.paired_fixture(
+            local=True,initial=True,package_binding=binding,runtime_switch=True)
+        if legacy_layout:
+            self._apply_legacy_attachment(arguments)
+        else:
+            self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+        attachment = decode((https.STATE/https.ATTACHMENT).read_bytes())
+        route_binding = '.'.join((plan['scope']['installationId'],plan['markerSha256'],attachment['pairSha256']))
+
+        def owner(origin,supplied,peer):
+            self.assertEqual((origin,supplied,peer.pair_sha256),(https.LOCAL_ORIGIN,route_binding,attachment['pairSha256']))
+
+        self.start(mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication',side_effect=owner))
+        templates = {name:(Path(__file__).resolve().parents[1]/'packaging/systemd'/name).read_bytes()
+                     for name in https.relay_units.MAINTENANCE_UNITS}
+        with https.EdgeInstall(lambda:None)._package() as (original,_):
+            targets = tuple({**original,'binding':https._edge_package_binding(entry),'maintenanceTemplates':templates,
+                             'launcher':str(self.prefix/'releases'/entry['version']/'bin/orbis-sentinel')}
+                            for entry in (new,*successors))
+        self.fixture_release_index = 0
+        self.fixture_targets = targets
+
+        def selected(*, recovery_binding=None):
+            if recovery_binding is None:
+                package = targets[self.fixture_release_index]
+            elif recovery_binding == binding:
+                package = original
+            else:
+                package, = (candidate for candidate in targets if candidate['binding'] == recovery_binding)
+            return nullcontext((package,lambda:None))
+
+        self.start(mock.patch.object(https.EdgeInstall,'_package',side_effect=selected))
+        self.start(mock.patch.object(https,'_retained_runtime',side_effect=retained))
+        return https.EdgeInstall(lambda:None,system=listener._edge_system()),journal,plan,actions,targets[0]
+
+    def test_runtime_switch_recovers_after_lost_listener_restart_reply(self):
+        https = recovery_https_install
+        writer,journal,_,actions,target = self._live_runtime_switch()
+        paths = (journal/'review.json',journal/'approval.json',self.marker,self.config,self.unit,self.environment,
+                 https.STATE/https.ATTACHMENT)
+        before = {path:path.read_bytes() for path in paths}
+        review,original_receipt = self.receipt_review()
+        self.listener_restart_lost = True
+        starting_edges = actions.count(('restart',https.SERVICE))
+        with self.assertRaisesRegex(OSError,'lost the successful listener restart reply'):
+            writer.adopt_runtime()
+        selected = https.STATE/https.RUNTIME_ADOPTION
+        self.assertFalse(selected.exists())
+        self.assertEqual(actions.count(('restart',self.unit.name)),1)
+        self.assertEqual(actions.count(('restart',https.SERVICE)),starting_edges)
+        with PrivateDirectory(https.STATE) as root:
+            self.assertTrue(https._runtime_switch_pending(root))
+        self.assertEqual(writer.schedule_maintenance(),{'phase':'maintenance-renewal-pending'})
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-verified'})
+        self.assertEqual(decode(selected.read_bytes())['successor'],target['binding'])
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-current'})
+        self.assertEqual(actions.count(('restart',self.unit.name)),1)
+        self.assertEqual(actions.count(('restart',https.SERVICE)),starting_edges+1)
+        with PrivateDirectory(https.STATE) as root:
+            self.assertFalse(https._runtime_switch_pending(root))
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),original_receipt)
+        self.assertEqual({path:path.read_bytes() for path in paths},before)
+
+    def test_runtime_switch_restores_approved_route_on_refused_owner(self):
+        https = recovery_https_install
+        writer,_,_,actions,_ = self._live_runtime_switch()
+        review,original_receipt = self.receipt_review()
+        owner = https.EdgeAttachment.prove_owner
+
+        def prove(attachment):
+            if attachment.runtime is not None:
+                raise ValueError('Fixture refused the candidate owner')
+            return owner(attachment)
+
+        with mock.patch.object(https.EdgeAttachment,'prove_owner',prove):
+            self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-rolled-back'})
+        self.assertFalse((https.STATE/https.RUNTIME_ADOPTION).exists())
+        with PrivateDirectory(https.STATE) as root, closing(https.publisher._Pins()) as pins:
+            self.assertTrue(https._restored_runtime(root,pins,(https.STATE/https.ATTACHMENT).read_bytes()))
+            pins.verify()
+        for unit in (self.unit.name,https.SERVICE):
+            self.assertFalse((self.units/(unit+'.d')/https.RUNTIME_DROPIN).exists())
+        count = actions.count(('restart',self.unit.name))
+        self.assertEqual(count,2)
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-rolled-back'})
+        self.assertEqual(actions.count(('restart',self.unit.name)),count)
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),original_receipt)
+
+    def test_repeated_runtime_upgrade_replays_rollback_and_retains_timer_lineage(self):
+        https = recovery_https_install
+        from orbis_sentinel.recovery_tailscale_boot import RelayBoot
+        import re
+
+        writer,_,_,actions,first = self._live_runtime_switch()
+        review,receipt = self.receipt_review()
+        selection = https.STATE/https.RUNTIME_ADOPTION
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-verified'})
+        first_receipt = selection.read_bytes()
+        self.fixture_release_index = 1
+        second = self.fixture_targets[1]
+        self.edge_restart_lost = True
+        with self.assertRaisesRegex(OSError,'lost the successful edge restart reply'):
+            writer.adopt_runtime()
+        self.assertEqual(selection.read_bytes(),first_receipt)
+        self.assertEqual(writer.schedule_maintenance(),{'phase':'maintenance-renewal-pending'})
+        attempts = actions.count(('restart',https.SERVICE))
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-verified'})
+        self.assertEqual(actions.count(('restart',https.SERVICE)),attempts)
+        second_receipt = selection.read_bytes()
+        self.assertEqual(decode(second_receipt)['previousRuntimeSha256'],digest(first_receipt))
+        self.fixture_release_index = 2
+        prove = https.EdgeAttachment.prove_owner
+
+        def refuse(attachment):
+            if attachment.runtime is not None and attachment.runtime.binding == self.fixture_targets[2]['binding']:
+                raise ValueError('Fixture refused the third owner')
+            return prove(attachment)
+
+        with mock.patch.object(https.EdgeAttachment,'prove_owner',refuse):
+            self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-rolled-back'})
+            self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-rolled-back'})
+        self.assertEqual(selection.read_bytes(),second_receipt)
+        self.assertEqual(self.edge_state['runningLauncher'],second['launcher'])
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+        self.fixture_release_index = 3
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-verified'})
+        self.assertEqual(decode(selection.read_bytes())['previousRuntimeSha256'],digest(second_receipt))
+        name = https.relay_units.MAINTENANCE_SERVICE
+        pattern = re.compile(re.escape(str(self.prefix))+r'/releases/[0-9.]+/bin/orbis-sentinel\Z')
+        with mock.patch.object(https.relay_units,'LAUNCHER',pattern):
+            path = self.units/name
+            service,_ = RelayBoot._timer_service(first,first['maintenanceTemplates'][name],True)
+            path.write_bytes(service)
+            path.chmod(0o644)
+            with mock.patch.object(RelayBoot,'schedule_maintenance',side_effect=lambda _pkg,check,**_:check()) as timer:
+                self.assertEqual(writer.schedule_maintenance(),{'phase':'maintenance-scheduled'})
+            self.assertEqual(timer.call_args.kwargs['predecessor']['binding'],first['binding'])
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+
+    def test_adopted_runtime_migrates_legacy_layout_and_renews_under_original_approval(self):
+        https = recovery_https_install
+        from orbis_sentinel import recovery_tailscale_boot
+
+        writer,_,plan,_,target = self._live_runtime_switch(legacy_layout=True)
+        review,receipt = self.receipt_review()
+        self.assertEqual(writer.adopt_runtime(),{'phase':'runtime-verified'})
+        self.assertEqual(writer.migrate_layout(),{'phase':'layout-verified'})
+        with closing(https.publisher._Pins()) as pins:
+            implementation = https.retained_transport_runtime(pins,renewal=True,local_renewal=True)
+            self.assertEqual(https._edge_package_binding(implementation['installation']),target['binding'])
+            https._retained_runtime.assert_called_with(pins,target['binding'],require_launcher=True)
+        anchor = plan['transport']['origin']['publicEdge']
+        public_state = https.STATE/'operations'/anchor['generation']
+        original = decode((public_state/'review.json').read_bytes())['package']
+        expected_ca = writer.export_ca(anchor['generation'])['caCertificateSha256']
+        with mock.patch.object(recovery_tailscale_boot.RelayBoot,'schedule_maintenance',
+                               side_effect=lambda _package,check,**_:check()) as schedule:
+            self.assertEqual(writer.schedule_maintenance(),{'phase':'maintenance-scheduled'})
+            args,options = schedule.call_args
+            self.assertEqual(args[0]['binding'],target['binding'])
+            self.assertEqual(options['predecessor']['binding'],original)
+        with mock.patch.object(https,'RENEWAL_WINDOW_SECONDS',500*https.SECONDS_PER_DAY):
+            private = writer.renew_private()
+            public = writer.renew_local()
+        self.assertEqual(private['phase'],'private-renewal-verified')
+        self.assertEqual(public['phase'],'https-transport-verified')
+        renewed = https.STATE/'operations'/public['operationId']
+        self.assertEqual(decode((renewed/'review.json').read_bytes())['package'],original)
+        self.assertNotEqual(original,target['binding'])
+        self.assertEqual(writer.export_ca(public['operationId'])['caCertificateSha256'],expected_ca)
+        self.assertEqual(writer.export_ca(anchor['generation'])['caCertificateSha256'],expected_ca)
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+
+    def test_recovery_runtime_selection_preserves_both_original_approvals(self):
+        https = recovery_https_install
+        self._local_installation_identity()
+        old,new,older,retained = self._signed_recovery_packages()
+        old_binding = https._edge_package_binding(old)
+        arguments,journal,plan,_,_ = self.paired_fixture(local=True,initial=True,package_binding=old_binding)
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+        reviewed = {path:path.read_bytes() for path in (journal/'review.json',journal/'approval.json',
+                    self.marker,self.config,self.unit,self.environment,https.STATE/https.ATTACHMENT)}
+        marker = reviewed[https.STATE/https.ATTACHMENT]
+        intent = decode((journal/'intent.json').read_bytes())
+        target = str(self.prefix/'releases'/new['version']/'bin/orbis-sentinel')
+        edge_path = self.units/(https.SERVICE+'.d')/https.RUNTIME_DROPIN
+        listener_path = self.units/(self.unit.name+'.d')/https.RUNTIME_DROPIN
+        listener_path.parent.mkdir(mode=0o700)
+        edge_body = https._runtime_override(target,('--recovery-https-edge',))
+        worker_args = ('--recovery-profile',str(self.config))
+        listener_body = https._runtime_override(target,worker_args)
+        receipt_path = https.STATE/https.RUNTIME_ADOPTION
+        receipt = https._runtime_adoption_record(marker,old_binding,plan,https._edge_package_binding(new),
+                                                 edge_body,listener_body)
+
+        def check_runtime():
+            with PrivateDirectory(https.STATE) as root, closing(https.publisher._Pins()) as pins:
+                selected = https._adopted_runtime(root,pins)
+                pins.verify()
+                return selected
+
+        self.assertIsNone(check_runtime())
+        for path,body in ((edge_path,edge_body),(listener_path,listener_body)):
+            path.write_bytes(body)
+            path.chmod(0o644)
+        self.write_private(receipt_path,encoded(receipt))
+        with mock.patch.object(https,'_retained_runtime',side_effect=retained):
+            self.assertEqual(check_runtime().launcher,target)
+            profile = self.paired_listener_profile()
+            profile['DropInPaths'] = str(listener_path)
+            new_arguments = ('/usr/bin/python3','-I',target,*worker_args)
+            _, status = profile['ExecStart'].split(' ; ignore_errors=no',1)
+            profile['ExecStart'] = ('{ path=/usr/bin/python3 ; argv[]='+' '.join(new_arguments)
+                                    +' ; ignore_errors=no'+status)
+            system = SimpleNamespace(listener_profile=lambda:dict(profile))
+            with self.assertRaises(ValueError):
+                listener._observe_root_listener(plan,intent,system)
+            argv = listener.PROC_ROOT/str(self.process['pid'])/'cmdline'
+            argv.write_bytes(b'\0'.join(os.fsencode(item) for item in new_arguments)+b'\0')
+            process,port = listener._observe_root_listener(plan,intent,system)
+            self.assertEqual(process,self.process)
+            self.assertEqual(port['port'],plan['listenPort'])
+            with self.subTest('unexpected effective sandbox value'):
+                profile['NoNewPrivileges'] = 'no'
+                with self.assertRaises(ValueError):
+                    listener._observe_root_listener(plan,intent,system)
+            with self.subTest('modified override'):
+                edge_path.write_bytes(edge_body+b'\n')
+                with self.assertRaises(ValueError):
+                    check_runtime()
+                edge_path.write_bytes(edge_body)
+            with self.subTest('older and unavailable runtimes'):
+                for substitute in (https._edge_package_binding(older),{**receipt['successor'],'packageSha256':'6'*64}):
+                    self.write_private(receipt_path,encoded({**receipt,'successor':substitute}))
+                    with self.assertRaises(ValueError):
+                        check_runtime()
+            self.write_private(receipt_path,encoded(receipt))
+            pending = receipt_path.with_name('.'+receipt_path.name+'.pending')
+            self.write_private(pending,encoded(receipt))
+            with self.assertRaises(ValueError):
+                check_runtime()
+            pending.unlink()
+            self.assertEqual(check_runtime().launcher,target)
+        self.assertEqual({path:path.read_bytes() for path in reviewed},reviewed)
+
+    def test_bundled_layout_preserves_the_old_review_and_renewal_history(self):
+        https = recovery_https_install
+        self._local_installation_identity()
+        original_ssl = https._ssl
+        days = '12'
+
+        def short_leaf(*args, **kwargs):
+            if args[:2] == ('x509','-req') and '-days' in args:
+                i = args.index('-days') + 1
+                args = (*args[:i],days,*args[i+1:])
+            return original_ssl(*args,**kwargs)
+
+        with mock.patch.object(https,'_ssl',side_effect=short_leaf):
+            arguments,_,plan,_,actions = self.paired_fixture(local=True,initial=True)
+        self._apply_legacy_attachment(arguments)
+        review,original_receipt = self.receipt_review()
+        writer = https.EdgeInstall(lambda:None,system=listener._edge_system())
+        paired_file = self.recovery/listener.PAIRED_FILE
+        paired = paired_file.read_bytes()
+        marker_path = https.STATE/https.ATTACHMENT
+        marker = marker_path.read_bytes()
+        anchor = plan['transport']['origin']['publicEdge']
+        directory = https.STATE/https.ATTACHMENTS/plan['operationId']
+        packet = decode((directory/'edge.json').read_bytes())
+        dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
+        approved_dropin = dropin.read_bytes()
+        self.assertEqual(decode(marker)['dropinSha256'],digest(approved_dropin))
+        self.rotating_local_leaf = True
+        days = '20'
+        with mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication'):
+            with mock.patch.object(https,'_ssl',side_effect=short_leaf):
+                earlier = writer.renew_local()
+            self.assertEqual(earlier['phase'],'https-transport-verified')
+            generation = https.STATE/'generations'/earlier['operationId']
+            operation = https.STATE/'operations'/earlier['operationId']
+            leaf = decode((generation/'facts.json').read_bytes())['certificateSha256']
+            credential = (generation/https.SELECTED_ATTACH_CREDENTIAL).read_bytes()
+            historical = (operation/https.ATTACHED_RENEWAL).read_bytes()
+            self.assertNotIn('attachmentSchema',decode(historical)['attachment'])
+            layout_path = https.STATE/https.BACKEND_LAYOUT
+            new_dropin = https._backend_dropin(https.STATE,https.BUNDLED_ATTACH_SCHEMA,packet)
+            layout = {'schema':https.MIGRATED_LAYOUT,'attachmentSha256':digest(marker),
+                      'public':{**anchor,'generation':earlier['operationId'],'receiptSha256':earlier['receiptSha256'],
+                                'certificateSha256':leaf},'dropinSha256':digest(new_dropin),
+                      'credentialSha256':digest(credential)}
+            count = actions.count(('restart',https.SERVICE))
+            self.assertEqual(writer.migrate_layout()['phase'],'layout-runtime-upgrade-required')
+            with writer._package() as (package,_):
+                package['maintenanceTemplates'] = {name:b'fixture signed member' for name in https.relay_units.MAINTENANCE_UNITS}
+            successor_package = {**package,'binding':{**package['binding'],'packageSha256':'1'*64}}
+
+            def choose_runtime(*, recovery_binding=None):
+                if recovery_binding is not None:
+                    self.assertEqual(recovery_binding,package['binding'])
+                selected = successor_package if recovery_binding is None else package
+                return nullcontext((selected,lambda:None))
+
+            with (mock.patch.object(https.EdgeInstall,'_package',side_effect=choose_runtime),
+                  mock.patch.object(https,'_retained_runtime',return_value={'fixture':'archived admission'}),
+                  mock.patch.object(https,'_retain_runtime') as retain):
+                self.assertEqual(writer.migrate_layout()['phase'],'layout-runtime-upgrade-required')
+                retain.assert_called_once_with(mock.ANY,package)
+            self.assertFalse(layout_path.exists())
+            self.assertEqual(dropin.read_bytes(),approved_dropin)
+            self.assertEqual(actions.count(('restart',https.SERVICE)),count)
+            dropin.write_bytes(approved_dropin+b'# foreign override\n')
+            with self.assertRaises(ValueError):
+                writer.migrate_layout()
+            self.assertEqual(actions.count(('restart',https.SERVICE)),count)
+            dropin.write_bytes(approved_dropin)
+            self.edge_restart_lost = True
+            with self.assertRaisesRegex(OSError,'lost the successful edge restart'):
+                writer.migrate_layout()
+            self.assertEqual(actions.count(('restart',https.SERVICE)),count+1)
+            self.assertFalse(layout_path.exists())
+            self.assertEqual(dropin.read_bytes(),new_dropin)
+            with self.assertRaises(ValueError):
+                listener.read_setup_receipt(self.recovery,review)
+            with self.assertRaises(ValueError):
+                writer.renew_local()
+            candidate = https.STATE/https.LAYOUT_MIGRATION/'candidate.json'
+            self.assertTrue(candidate.is_file())
+            replace = https._replace_layout_file
+
+            def lost_publication(*args):
+                replace(*args)
+                if args[1] == layout_path:
+                    raise OSError('Fixture lost the layout publication reply')
+
+            with (mock.patch.object(https,'_replace_layout_file',side_effect=lost_publication),
+                  self.assertRaisesRegex(OSError,'lost the layout publication reply')):
+                writer.migrate_layout()
+            self.assertEqual(layout_path.read_bytes(),encoded(layout))
+            self.assertTrue(candidate.is_file())
+            self.assertEqual(writer.migrate_layout()['phase'],'layout-verified')
+            self.assertEqual(writer.migrate_layout()['phase'],'layout-current')
+            self.assertFalse(candidate.exists())
+            self.assertEqual(actions.count(('restart',https.SERVICE)),count+1)
+            self.write_private(layout_path,encoded({**layout,'attachmentSha256':'0'*64}))
+            with self.assertRaises(ValueError):
+                listener.read_setup_receipt(self.recovery,review)
+            self.write_private(layout_path,encoded(layout))
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),original_receipt)
+            dropin.write_bytes(approved_dropin)
+            with self.assertRaises(ValueError):
+                listener.read_setup_receipt(self.recovery,review)
+            dropin.write_bytes(new_dropin)
+            rotated = writer.renew_private()
+            self.assertEqual(rotated['phase'],'private-renewal-verified')
+            later = writer.renew_local()
+            self.assertEqual(later['phase'],'https-transport-verified')
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),original_receipt)
+            selected = https.STATE/'active'/https.BACKEND_SELECTOR/https.BACKEND_FILES[0]
+            self.assertEqual(decode(selected.read_bytes())['generationId'],rotated['generationId'])
+        self.assertEqual((operation/https.ATTACHED_RENEWAL).read_bytes(),historical)
+        self.assertEqual((generation/https.SELECTED_ATTACH_CREDENTIAL).read_bytes(),credential)
+        self.assertEqual(marker_path.read_bytes(),marker)
+        self.assertEqual(paired_file.read_bytes(),paired)
+
+    def test_bundled_layout_restores_the_paired_edge_after_owner_refusal(self):
+        https = recovery_https_install
+        self._local_installation_identity()
+        arguments,_,_,_,actions = self.paired_fixture(local=True,initial=True)
+        self._apply_legacy_attachment(arguments)
+        review,receipt = self.receipt_review()
+        writer = https.EdgeInstall(lambda:None,system=listener._edge_system())
+        with writer._package() as (package,_):
+            package['maintenanceTemplates'] = {name:b'fixture signed member' for name in https.relay_units.MAINTENANCE_UNITS}
+        marker = (https.STATE/https.ATTACHMENT).read_bytes()
+        dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
+        original_dropin = dropin.read_bytes()
+        prove_owner = https.EdgeAttachment.prove_owner
+        self.rotating_local_leaf = True
+
+        def refuse(attachment):
+            if attachment.layout == https.BUNDLED_ATTACH_SCHEMA:
+                raise ValueError('Fixture owner declined candidate layout')
+            prove_owner(attachment)
+
+        with mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication'):
+            with mock.patch.object(https.EdgeAttachment,'prove_owner',autospec=True,side_effect=refuse):
+                self.assertEqual(writer.migrate_layout()['phase'],'layout-rolled-back')
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+            self.assertEqual(dropin.read_bytes(),original_dropin)
+            self.assertEqual((https.STATE/https.ATTACHMENT).read_bytes(),marker)
+            self.assertFalse((https.STATE/https.BACKEND_LAYOUT).exists())
+            self.assertFalse((https.STATE/https.LAYOUT_MIGRATION/'candidate.json').exists())
+            self.assertEqual(writer.migrate_layout()['phase'],'layout-verified')
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+        self.assertEqual(actions.count(('restart',https.SERVICE)),3)
+
+    def test_private_renewal_resumes_edge_restart_and_carries_pair_into_public_renewal(self):
+        https = recovery_https_install
+        identity = self._local_installation_identity()
+        arguments, _, plan, _, actions = self.paired_fixture(local=True,initial=True)
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+        review, receipt = self.receipt_review()
+        original = (https.STATE/https.ATTACHMENT).read_bytes()
+        first = (https.STATE/'active'/https.BACKEND_SELECTOR).resolve()
+        self.rotating_local_leaf = True
+        self.edge_restart_lost = True
+        writer = https.EdgeInstall(lambda:None,system=listener._edge_system())
+        binding = '.'.join((identity,plan['markerSha256'],decode(original)['pairSha256']))
+
+        def owner(origin,supplied,peer):
+            self.assertEqual((origin,supplied,peer.pair_sha256),
+                             (https.LOCAL_ORIGIN,binding,decode(original)['pairSha256']))
+
+        with (mock.patch.object(https,'RENEWAL_WINDOW_SECONDS',500*https.SECONDS_PER_DAY),
+              mock.patch.object(https,'_local_installation',side_effect=AssertionError('Docker custody reread')),
+              mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication',side_effect=owner) as authorized):
+            with self.assertRaisesRegex(OSError,'lost the successful edge restart'):
+                writer.renew_private()
+            candidate = https.STATE/https.PRIVATE_RENEWAL/'candidate.json'
+            self.assertTrue(candidate.exists())
+            chosen = https.STATE/'active'/https.BACKEND_SELECTOR
+            self.assertNotEqual(chosen.resolve(),first)
+            result = writer.renew_private()
+            self.assertEqual(result['phase'],'private-renewal-verified')
+            self.assertFalse(candidate.exists())
+            after = decode((chosen/https.BACKEND_FILES[0]).read_bytes())
+            self.assertEqual(after['generationId'],result['generationId'])
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+            self.assertEqual(actions.count(('restart',https.SERVICE)),2)
+            public = writer.renew_local()
+            self.assertEqual(public['phase'],'https-transport-verified')
+            carried = decode((chosen/https.BACKEND_FILES[0]).read_bytes())
+            self.assertEqual(after['generationId'],carried['generationId'])
+            self.assertNotEqual(after['publicLeafSha256'],carried['publicLeafSha256'])
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+            with mock.patch.object(https,'boot_identity',return_value='b'*64):
+                self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+            self.assertGreater(authorized.call_count,0)
+        self.assertEqual(writer.renew_private()['phase'],'private-renewal-not-due')
+        self.assertEqual((https.STATE/https.ATTACHMENT).read_bytes(),original)
+
+    def test_private_renewal_restores_verified_previous_edge_when_new_owner_proof_fails(self):
+        https = recovery_https_install
+        identity = self._local_installation_identity()
+        arguments, _, plan, _, actions = self.paired_fixture(local=True,initial=True)
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+        review, receipt = self.receipt_review()
+        marker = (https.STATE/https.ATTACHMENT).read_bytes()
+        selected = https.STATE/'active'/https.BACKEND_SELECTOR
+        first = selected.resolve()
+        self.rotating_local_leaf = True
+        writer = https.EdgeInstall(lambda:None,system=listener._edge_system())
+        prove = https.EdgeAttachment.prove_owner
+
+        def failed_successor(attachment):
+            if attachment.effective != attachment.packet:
+                raise ValueError('Fixture private owner proof refused')
+            return prove(attachment)
+
+        def owner(origin,supplied,peer):
+            self.assertEqual((origin,supplied),(
+                https.LOCAL_ORIGIN,'.'.join((identity,plan['markerSha256'],peer.pair_sha256))))
+
+        with (mock.patch.object(https,'RENEWAL_WINDOW_SECONDS',500*https.SECONDS_PER_DAY),
+              mock.patch.object(https.EdgeAttachment,'prove_owner',autospec=True,side_effect=failed_successor),
+              mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication',side_effect=owner)):
+            self.assertEqual(writer.renew_private(),{'phase':'private-renewal-rolled-back'})
+        self.assertEqual(selected.resolve(),first)
+        self.assertEqual((https.STATE/https.ATTACHMENT).read_bytes(),marker)
+        self.assertFalse((https.STATE/https.PRIVATE_RENEWAL/'active').exists())
+        self.assertFalse((https.STATE/https.PRIVATE_RENEWAL/'candidate.json').exists())
+        self.assertEqual(actions.count(('restart',https.SERVICE)),3)
+        with mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication',side_effect=owner):
+            self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+            with closing(http.client.HTTPSConnection('localhost',9443,context=self.public_edge_fixture.context,timeout=3)) as client:
+                client.request('GET',recovery_gateway.BASE+'/')
+                with client.getresponse() as reply:
+                    self.assertEqual(reply.status,200)
+
+    def test_maintenance_scheduling_requires_the_live_published_owner(self):
+        from orbis_sentinel import recovery_tailscale_boot
+
+        https = recovery_https_install
+        identity = self._local_installation_identity()
+        arguments,_,plan,_,_ = self.paired_fixture(local=True,initial=True)
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+        writer = https.EdgeInstall(lambda:None,system=listener._edge_system())
+        with writer._package() as (package,_):
+            package['maintenanceTemplates'] = {name:b'fixture signed member' for name in https.relay_units.MAINTENANCE_UNITS}
+        marker = (https.STATE/https.ATTACHMENT).read_bytes()
+        with mock.patch.object(recovery_tailscale_boot.RelayBoot,'schedule_maintenance',autospec=True) as schedule:
+            with self.assertRaises(ValueError):
+                writer.schedule_maintenance()
+            schedule.assert_not_called()
+
+            def owner(origin,supplied,peer):
+                self.assertEqual((origin,supplied),(
+                    https.LOCAL_ORIGIN,'.'.join((identity,plan['markerSha256'],peer.pair_sha256))))
+
+            def observed(installer,received,verify):
+                self.assertEqual(installer.state,https.STATE)
+                self.assertEqual(received,package)
+                verify()
+
+            schedule.side_effect = observed
+            with mock.patch.object(recovery_sessions.RecoverySessions,'check_local_edge_publication',side_effect=owner):
+                self.assertEqual(writer.schedule_maintenance(),{'phase':'maintenance-scheduled'})
+            schedule.assert_called_once()
+        self.assertEqual((https.STATE/https.ATTACHMENT).read_bytes(),marker)
+
     def test_retained_tailnet_origin_attaches_with_both_tls_legs_and_no_dns(self):
         arguments, _, plan, _, actions = self.paired_fixture(tailnet=True, initial=True)
         self.assertEqual(plan['transport']['origin']['ingressMode'], recovery_https_edge.TAILSCALE_INGRESS)
@@ -1103,14 +1778,16 @@ class ListenerInstallTests(unittest.TestCase):
             write = https._exact_component
             def lose_selector_write(directory,name,body):
                 write(directory,name,body)
-                if name == https.SELECTED_ATTACH_CREDENTIAL:
+                if name == https.BACKEND_FILES[0]:
                     raise OSError('Fixture lost the selected envelope staging reply')
             with (mock.patch.object(https,'_exact_component',side_effect=lose_selector_write),
                   self.assertRaisesRegex(OSError,'lost the selected envelope')):
                 self.actor.apply_builtin(*arguments)
             dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
             self.assertFalse(dropin.exists())
-            envelope_path = https.STATE/'active'/https.SELECTED_ATTACH_CREDENTIAL
+            retained = https.STATE/https.ATTACHMENTS/plan['operationId']/'edge.json'
+            envelope = retained.read_bytes()
+            envelope_path = https.STATE/'active'/https.BACKEND_BUNDLES/digest(envelope)/https.BACKEND_FILES[0]
             staged = envelope_path.stat()
             result = self.actor.apply_builtin(*arguments)
             self.assertEqual(result['phase'], 'listener-verified')
@@ -1123,13 +1800,14 @@ class ListenerInstallTests(unittest.TestCase):
         self.assertEqual(paired['listenerSocket']['address'], '127.0.0.1')
         https = recovery_https_install
         retained = https.STATE/https.ATTACHMENTS/plan['operationId']/'edge.json'
-        selected = https.STATE/'active'/https.SELECTED_ATTACH_CREDENTIAL
+        selected = https.STATE/'active'/https.BACKEND_SELECTOR/https.BACKEND_FILES[0]
         envelope = retained.read_bytes()
         self.assertEqual(selected.read_bytes(),envelope)
         attachment = decode((https.STATE/https.ATTACHMENT).read_bytes())
-        self.assertEqual(attachment['schema'],https.SELECTED_ATTACH_SCHEMA)
+        self.assertEqual(attachment['schema'],https.BUNDLED_ATTACH_SCHEMA)
         dropin = self.units/(https.SERVICE+'.d')/https.ATTACH_DROPIN
-        self.assertIn(str(selected),dropin.read_text())
+        for name in https.BACKEND_FILES:
+            self.assertIn(str(selected.parent/name),dropin.read_text())
         self.write_private(selected,encoded({**decode(envelope),'publicLeafSha256':'0'*64}))
         with self.assertRaises(ValueError):
             listener.read_setup_receipt(self.recovery,review)
@@ -1138,6 +1816,13 @@ class ListenerInstallTests(unittest.TestCase):
               listener._probe_edge(config,self.marker.read_bytes())):
             self.fail('A crossed deployment packet must not produce a held edge')
         self.write_private(selected,envelope)
+        self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+        ca = selected.parent/https.BACKEND_FILES[1]
+        original_ca = ca.read_bytes()
+        self.write_private(ca,b'crossed backend CA fixture')
+        with self.assertRaises(ValueError):
+            listener.read_setup_receipt(self.recovery,review)
+        self.write_private(ca,original_ca)
         self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
 
     def test_builtin_terminal_uses_both_tls_legs_and_same_owner_before_fence_retires(self):
@@ -1221,7 +1906,7 @@ class ListenerInstallTests(unittest.TestCase):
         # Keep the tested process unchanged while withdrawing the Root-side
         # source files. The owner's separate runtime check would also refuse.
         with (mock.patch.object(self.owner_setup,'_check'),
-              mock.patch.object(self.owner_setup.backend,'_check')):
+              mock.patch.object(self.owner_setup.backend,'verify')):
             try:
                 with self.assertRaises(FileNotFoundError), self.observed_host_transition(review) as recheck:
                     self.marker.rename(saved_marker)

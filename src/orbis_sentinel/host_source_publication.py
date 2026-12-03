@@ -355,6 +355,42 @@ def _producer(pins, *, recorded=None):
     return result
 
 
+def _archived_producer(pins, version, package_sha, source_commit):
+    """Resolve a legacy approval from a completed and admitted activation."""
+    if (not _matches(version, _VERSION) or len(version) > 128
+            or not _matches(package_sha, _SHA) or not _matches(source_commit, _COMMIT)):
+        fail()
+    wanted = (version, package_sha, source_commit)
+    state_fd = pins.directory(STATE, 0o700)
+    for name in sorted(os.listdir(state_fd)):
+        if not re.fullmatch(r'result-[a-f0-9]{32}\.json', name):
+            continue
+        path = STATE / name
+        try:
+            # Inspect unrelated history without holding its files open.
+            with contextlib.closing(_Pins()) as discovery:
+                outcome = discovery.file(path, MAX_FILE, 0o600)
+                activation = _json(outcome)
+                discovery.verify()
+        except (OSError, SourcePublicationError):
+            continue
+        candidate = activation.get('candidate') if isinstance(activation, dict) else None
+        if (not isinstance(candidate, dict) or activation.get('phase') != 'complete'
+                or tuple(candidate.get(key) for key in ('version', 'sha256', 'sourceCommit')) != wanted):
+            continue
+        activation_id = name.removeprefix('result-').removesuffix('.json')
+        if activation.get('id') != activation_id or pins.file(path, MAX_FILE, 0o600) != outcome:
+            fail()
+        admission_path = STATE / ('admission-' + activation_id + '.json')
+        admission = pins.file(admission_path, MAX_FILE, 0o600)
+        if any(pins.files[item][2] != pins.directories[STATE][2] for item in (path, admission_path)):
+            fail()
+        recorded = {'activationId': activation_id, 'installation': candidate,
+                    'activationSha256': sha(outcome), 'admissionSha256': sha(admission)}
+        return _producer(pins, recorded=recorded)
+    return None
+
+
 def _location(url):
     if type(url) is not str or any(ord(character) < 33 or ord(character) > 126 for character in url):
         fail()

@@ -15,7 +15,8 @@ import unittest
 from unittest import mock
 
 from orbis_sentinel import bootstrap_control, recovery_backend_tls as backend, recovery_config, recovery_control
-from orbis_sentinel import recovery_gateway, recovery_listener_install as listener, recovery_runtime, recovery_sessions
+from orbis_sentinel import recovery_gateway, recovery_https_edge as edge, recovery_listener_install as listener
+from orbis_sentinel import recovery_runtime, recovery_sessions
 from orbis_sentinel.bootstrap_source import decode, digest, encoded
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -166,6 +167,18 @@ class Pairs(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.prepare(lambda: (_ for _ in ()).throw(ValueError('guard changed')))
 
+    def test_prepared_pair_replay_can_use_writable_role_roots_under_readonly_parents(self):
+        manifest = self.prepare()
+        mkdir = os.mkdir
+
+        def writable_role_only(name,*args,**kwargs):
+            if name in (self.receiver.name,self.private.name):
+                raise PermissionError('Fixture role parent is read-only')
+            return mkdir(name,*args,**kwargs)
+
+        with mock.patch.object(os,'mkdir',side_effect=writable_role_only):
+            self.assertEqual(self.prepare(),manifest)
+
     def test_portable_purpose_verification_never_creates_a_generation_file(self):
         self.prepare()
         folder = self.receiver/PAIR
@@ -203,6 +216,243 @@ class Pairs(unittest.TestCase):
         self.prepare()
         self.assertEqual(key.read_bytes(),before)
         self.assertFalse((self.receiver/PAIR/('.'+backend.MANIFEST+'.pending')).exists())
+
+    def test_successors_keep_enrollment_and_use_unique_role_keys_after_expiry(self):
+        from orbis_sentinel import recovery_https_install
+
+        openssl = recovery_https_install._ssl
+        def short_leaves(*args, **kwargs):
+            return openssl(*(item if item != '90' else '1' for item in args),**kwargs)
+        with mock.patch.object(recovery_https_install,'_ssl',side_effect=short_leaves):
+            anchor = self.prepare()
+        intent = {**self.intent,'pairSha256':anchor}
+        base = self.receiver/PAIR/backend.MANIFEST
+        initial = base.read_bytes()
+        initial_end = decode(initial)['client']['notAfterSec']
+        day = int(time.time() // backend.SECONDS_PER_DAY)
+        with mock.patch.object(backend.time,'time',return_value=initial_end):
+            with self.assertRaises(ValueError), backend.held_prepared_pair(self.plan,intent):
+                self.fail('Original pair still considered current')
+            with self.assertRaises(ValueError), backend.open_listener(
+                    self.marker_body,self.plan['markerSha256'],self.config_body):
+                self.fail('Old certificates are still accepted by the server')
+            first = backend.prepare_successor(self.plan,intent,None,day,lambda:None)
+            self.assertEqual(first,backend.prepare_successor(self.plan,intent,None,day,lambda:None,
+                                                               expected_sha=first.material_sha256))
+            second = backend.prepare_successor(self.plan,intent,first,day,lambda:None)
+        self.assertEqual(base.read_bytes(),initial)
+        with (backend.held_prepared_pair(self.plan,intent) as original,
+              backend.held_successor_pair(self.plan,intent,first) as successor,
+              backend.held_successor_pair(self.plan,intent,second) as later):
+            self.assertEqual(successor.manifest['binding']['predecessorSha256'],anchor)
+            self.assertEqual(later.manifest['binding']['predecessorSha256'],first.material_sha256)
+            self.assertEqual(len(original.public_keys | successor.public_keys | later.public_keys),9)
+            self.assertEqual(later.manifest['binding']['pairId'],PAIR)
+        for previous, altered in ((first,{**intent,'approvalSha256':'9'*64}),
+                                  (backend.GenerationReceipt(first.generation,'9'*64),intent)):
+            with self.subTest(previous=previous), self.assertRaises(ValueError):
+                backend.prepare_successor(self.plan,altered,previous,
+                                          int(time.time() // backend.SECONDS_PER_DAY),lambda:None)
+
+    def test_successor_manifest_transaction_replays_and_does_not_touch_active_pair(self):
+        from orbis_sentinel import recovery_https_install
+
+        intent = {**self.intent,'pairSha256':self.prepare()}
+        day = int(time.time() // backend.SECONDS_PER_DAY)
+        original = {entry.name:entry.read_bytes() for entry in (self.receiver/PAIR).iterdir()}
+        publish = recovery_https_install._exact_component
+
+        def intercept(directory,name,body):
+            if name == backend.MANIFEST and directory.path.parent == self.receiver:
+                self.write(directory.path/('.'+name+'.pending'),body)
+                raise OSError('fixture lost successor write response')
+            return publish(directory,name,body)
+
+        with mock.patch.object(recovery_https_install,'_exact_component',side_effect=intercept):
+            with self.assertRaises(OSError):
+                backend.prepare_successor(self.plan,intent,None,day,lambda:None)
+        generated, = (folder for folder in self.receiver.iterdir() if folder.name != PAIR)
+        manifest = generated/('.'+backend.MANIFEST+'.pending')
+        candidate = backend.GenerationReceipt(generated.name,digest(manifest.read_bytes()))
+        leaf = (generated/'server.pem').read_bytes()
+        with self.assertRaises(ValueError), backend.held_successor_pair(self.plan,intent,candidate):
+            self.fail('Incomplete successor opened')
+        self.assertEqual(backend.prepare_successor(self.plan,intent,None,day,lambda:None),candidate)
+        self.assertEqual((generated/'server.pem').read_bytes(),leaf)
+        self.assertFalse(manifest.exists())
+        self.assertEqual({entry.name:entry.read_bytes() for entry in (self.receiver/PAIR).iterdir()},original)
+
+    def test_successor_envelope_and_listener_authenticate_only_exact_matching_peer(self):
+        self.config_body.update(origin=edge.LOCAL_ORIGIN,listenPort=edge.LOCAL_UPSTREAM_PORT)
+        self.marker_body.update(origin=edge.LOCAL_ORIGIN,configSha256=digest(encoded(self.config_body)))
+        self.plan.update(scope={**self.plan['scope'],'origin':edge.LOCAL_ORIGIN},listenPort=edge.LOCAL_UPSTREAM_PORT,
+                         markerSha256=digest(encoded(self.marker_body)),configSha256=self.marker_body['configSha256'])
+        anchor = self.prepare()
+        intent = {**self.intent,'pairSha256':anchor}
+        receipt = backend.prepare_successor(self.plan,intent,None,int(time.time() // backend.SECONDS_PER_DAY),lambda:None)
+        config = {'origin':edge.LOCAL_ORIGIN,'upstreamPort':edge.LOCAL_UPSTREAM_PORT,
+                  'bind':edge.LOCAL_BIND,'allow':'127.0.0.0/8'}
+        profile = encoded(config)
+        public_chain = (self.receiver/PAIR/'server.pem').read_bytes()
+
+        def roundtrip(client, peer):
+            def serve(sock):
+                with peer.authenticate(sock,time.monotonic()+2,threading.Event()) as tls:
+                    return tls.recv(2)
+
+            raw_client, raw_server = socket.socketpair()
+            with raw_client, raw_server, ThreadPoolExecutor(max_workers=1) as pool:
+                raw_client.settimeout(2)
+                future = pool.submit(serve,raw_server)
+                with client.authenticate(raw_client) as tls:
+                    tls.sendall(b'ok')
+                    return future.result(timeout=3)
+
+        with (ExitStack() as handles,
+              backend.open_listener(self.marker_body,self.plan['markerSha256'],self.config_body) as old,
+              backend.open_successor_listener(self.marker_body,self.plan['markerSha256'],self.config_body,anchor,receipt) as new,
+              backend.held_prepared_pair(self.plan,intent) as initial,
+              backend.held_successor_pair(self.plan,intent,receipt) as successor):
+            def client_for(pair):
+                packet = pair.envelope(digest(profile),edge._leaf_hash(public_chain))
+                files = [handles.enter_context((pair.authority/name).open('rb'))
+                         for name in ('ca.pem','client.pem','client-key.pem')]
+                credentials = [None,*[(item.fileno(),item.read()) for item in files]]
+                return edge.PendingBackendTLS(packet,credentials,config,profile,public_chain,pair.verify)
+
+            first, later = client_for(initial),client_for(successor)
+            self.assertEqual(new.pair_sha256,old.pair_sha256)
+            self.assertEqual(first.local_publication,later.local_publication)
+            for matching in ((first,old),(later,new)):
+                self.assertEqual(roundtrip(*matching),b'ok')
+            for crossed in ((first,new),(later,old)):
+                with self.assertRaises(ssl.SSLError):
+                    roundtrip(*crossed)
+        rejected = backend.GenerationReceipt(receipt.generation,'8'*64)
+        with self.assertRaises(ValueError), backend.open_successor_listener(
+                self.marker_body,self.plan['markerSha256'],self.config_body,anchor,rejected):
+            self.fail('Unreviewed material opened a server context')
+
+    def test_one_running_recovery_listener_overlaps_and_retires_exact_tls_generations(self):
+        anchor = self.prepare()
+        intent = {**self.intent,'pairSha256':anchor}
+        receipt = backend.prepare_successor(self.plan,intent,None,int(time.time() // backend.SECONDS_PER_DAY),lambda:None)
+        initial = backend.GenerationReceipt(PAIR,anchor)
+        original, overlap, committed = (initial,None), (initial,receipt), (receipt,None)
+        target = self.receiver/(PAIR+'.selection.json')
+        marker_sha = self.plan['markerSha256']
+        self.write(self.config,encoded(self.config_body))
+        self.write(self.marker,encoded(self.marker_body))
+        replace = os.replace
+
+        def select(before,after):
+            return backend.publish_listener_selection(self.plan,intent,before,after,lambda:None)
+
+        def interrupt(src,dst,*args,**kwargs):
+            if dst == target.name:
+                raise OSError('lost fixture write before publish')
+            return replace(src,dst,*args,**kwargs)
+
+        def lost_reply(src,dst,*args,**kwargs):
+            result = replace(src,dst,*args,**kwargs)
+            if dst == target.name:
+                raise OSError('lost fixture reply after publish')
+            return result
+
+        ready, stop = threading.Event(), threading.Event()
+        addresses, errors = [], []
+        def bound(address):
+            addresses.append(address)
+            ready.set()
+
+        def query(ca,pair,protocol):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = context.maximum_version = protocol
+            issuer = self.private/ca
+            identity = self.private/pair
+            context.load_verify_locations(cafile=issuer/'ca.pem')
+            context.load_cert_chain(identity/'client.pem',identity/'client-key.pem')
+            name = edge.backend_server_name(None if ca == PAIR else ca)
+            request = (b'GET /sentinel/recovery/ HTTP/1.1\r\nHost: recovery.example.test:8443\r\n'
+                       b'Connection: close\r\n\r\n')
+            with socket.create_connection(addresses[0],timeout=3) as raw, context.wrap_socket(raw,server_hostname=name) as tls:
+                tls.sendall(request)
+                with http.client.HTTPResponse(tls) as response:
+                    response.begin()
+                    return response.status
+
+        with recovery_config.RecoveryConfig(self.config) as config, listener.setup_profile(config,self.config) as setup:
+            def serve():
+                try:
+                    recovery_runtime.run_recovery(directory=str(self.recovery),image_id=IMAGE,origin=ORIGIN,
+                        address=('127.0.0.1',0),status=lambda:None,stop=stop,ready=bound,check=setup.verify,
+                        control=True,setup=setup,installed_listener=True,backend=setup.backend)
+                except BaseException as error:
+                    errors.append(error)
+                    ready.set()
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            protocol = ssl.TLSVersion.TLSv1_3
+            denied = (ssl.SSLError,ConnectionResetError,http.client.RemoteDisconnected)
+            try:
+                self.assertTrue(ready.wait(3))
+                self.assertEqual(errors,[])
+                self.assertEqual(query(PAIR,PAIR,protocol),200)
+                with self.assertRaises(denied):
+                    query(receipt.generation,receipt.generation,protocol)
+                with mock.patch.object(backend.os,'replace',side_effect=interrupt), self.assertRaises(OSError):
+                    select(original,overlap)
+                self.assertFalse(target.exists())
+                self.assertEqual(query(PAIR,PAIR,protocol),200)
+                self.assertEqual(select(original,overlap),select(original,overlap))
+                for version in (ssl.TLSVersion.TLSv1_2,ssl.TLSVersion.TLSv1_3):
+                    self.assertEqual(query(PAIR,PAIR,version),200)
+                    self.assertEqual(query(receipt.generation,receipt.generation,version),200)
+                    for trust, credential in ((PAIR,receipt.generation),(receipt.generation,PAIR)):
+                        with self.assertRaises(denied):
+                            query(trust,credential,version)
+                select(overlap,original)
+                with self.assertRaises(denied):
+                    query(receipt.generation,receipt.generation,protocol)
+                self.assertEqual(query(PAIR,PAIR,protocol),200)
+                select(original,overlap)
+                self.assertEqual(query(receipt.generation,receipt.generation,protocol),200)
+                with mock.patch.object(backend.os,'replace',side_effect=lost_reply), self.assertRaises(OSError):
+                    select(overlap,committed)
+                self.assertEqual(select(overlap,committed),digest(target.read_bytes()))
+                self.assertEqual(query(receipt.generation,receipt.generation,protocol),200)
+                with self.assertRaises(denied):
+                    query(PAIR,PAIR,protocol)
+                with self.assertRaises(ValueError):
+                    select(overlap,original)
+                self.assertEqual(setup.backend.pair_sha256,anchor)
+                self.assertTrue(thread.is_alive())
+                self.assertEqual(len(addresses),1)
+            finally:
+                stop.set()
+                thread.join(4)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors,[])
+        with backend.open_listener(self.marker_body,marker_sha,self.config_body) as restarted:
+            self.assertEqual(restarted.pair_sha256,anchor)
+        target.unlink()
+        with self.assertRaises(ValueError), backend.open_listener(self.marker_body,marker_sha,self.config_body):
+            self.fail('Missing required selection reverted to the original pair')
+
+    def test_listener_selection_cannot_cross_the_original_approval(self):
+        anchor = self.prepare()
+        altered = backend.binding_for(self.plan,{**self.intent,'approvalSha256':'e'*64})
+        day = int(time.time() // backend.SECONDS_PER_DAY)
+        binding = backend._successor_binding(altered,anchor,anchor,day)
+        material = backend._prepare_generation(binding,lambda:None)
+        marker_sha = self.plan['markerSha256']
+        select = {'schema':backend.SELECTION,'markerSha256':marker_sha,'enrollmentPairSha256':anchor,
+                  'active':{'generationId':PAIR,'materialSha256':anchor},
+                  'candidate':{'generationId':binding['generationId'],'materialSha256':material}}
+        self.write(self.receiver/(PAIR+'.selection.json'),encoded(select))
+        with self.assertRaises(ValueError), backend.open_listener(self.marker_body,marker_sha,self.config_body):
+            self.fail('A different approval selected a successor')
 
     def test_partial_pending_key_stays_unpublished_and_prepared_keys_are_never_reissued(self):
         from orbis_sentinel import recovery_listener_install

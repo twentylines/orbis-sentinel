@@ -37,11 +37,14 @@ SSL_TOOL = '/usr/bin/openssl'
 SYSTEMCTL = '/usr/bin/systemctl'
 UNIT = 'orbis-sentinel-recovery-https'
 SERVICE, SOCKET = UNIT + '.service', UNIT + '.socket'
+EDGE_PACKAGE_MEMBERS = (f'packaging/systemd/{SOCKET}', f'packaging/systemd/{SERVICE}',
+                        'src/orbis_sentinel/recovery_https_edge.py', 'src/orbis_sentinel/recovery_https_install.py')
 REQUEST = 'orbis.sentinel-recovery-https-request.v1'
 ONLINE_REQUEST = 'orbis.sentinel-recovery-https-request.v2'
 TAILSCALE_REQUEST = 'orbis.sentinel-recovery-https-request.v3'
 NATIVE_CERTIFICATE_PAIR = 'native-certificate.pem'
 LOCAL_REQUEST = 'orbis.sentinel-recovery-https-request.v4'
+RENEWABLE_INGRESS = {LOCAL_REQUEST: LOCAL_INGRESS, TAILSCALE_REQUEST: TAILSCALE_INGRESS}
 ONLINE_INPUT = 'orbis.sentinel-recovery-https-provisioning.v1'
 TAILSCALE_INPUT = 'orbis.sentinel-recovery-tailscale-https-provisioning.v1'
 REVIEW = 'orbis.sentinel-recovery-https-review.v1'
@@ -51,13 +54,32 @@ ATTACHMENT = 'backend-attachment.json'
 ATTACHMENTS = 'backend-attachments'
 ATTACH_SCHEMA = 'orbis.sentinel-recovery-https-attachment.v1'
 SELECTED_ATTACH_SCHEMA = 'orbis.sentinel-recovery-https-attachment.v2'
+BUNDLED_ATTACH_SCHEMA = 'orbis.sentinel-recovery-https-attachment.v3'
+RENEWABLE_ATTACHMENTS = (SELECTED_ATTACH_SCHEMA, BUNDLED_ATTACH_SCHEMA)
 SELECTED_ATTACH_CREDENTIAL = 'backend-edge.json'
+BACKEND_SELECTOR = 'backend-credentials'
+BACKEND_BUNDLES = 'backend-bundles'
+BACKEND_LAYOUT = 'backend-layout.json'
+MIGRATED_LAYOUT = 'orbis.sentinel-recovery-edge-layout.v1'
+LAYOUT_MIGRATION = 'backend-layout-migration'
+LAYOUT_CANDIDATE = 'orbis.sentinel-recovery-edge-layout-candidate.v1'
+PRIVATE_RENEWAL = 'private-renewal'
+PRIVATE_BACKEND = 'orbis.sentinel-recovery-private-backend.v1'
+PRIVATE_TRANSACTION = 'orbis.sentinel-recovery-private-renewal.v1'
 ATTACHED_RENEWAL = 'attached-renewal.json'
 AUTOMATIC_RENEWAL = 'orbis.sentinel-recovery-https-automatic-renewal.v1'
 DAILY_AUTOMATIC_RENEWAL = 'orbis.sentinel-recovery-https-automatic-renewal.v2'
 SECONDS_PER_DAY = 86_400
 RENEWAL_WINDOW_SECONDS = 30 * SECONDS_PER_DAY
+LOCAL_RENEWAL = 'local-renewal'
 RUNTIME_CLOSURES = 'runtime-closures'
+RUNTIME_ADOPTION = 'runtime-adoption.json'
+ADOPTED_RUNTIME = 'orbis.sentinel-recovery-runtime-adoption.v1'
+RUNTIME_DROPIN = '95-recovery-runtime.conf'
+RUNTIME_SWITCH = 'runtime-switch'
+RUNTIME_TRANSITION = 'transition.json'
+RUNTIME_HISTORY = 'receipts'
+LISTENER_UNIT_MEMBER = 'packaging/systemd/orbis-sentinel-recovery.service'
 RENEWAL_RUNTIME = None
 ATTACH_DROPIN = '90-recovery-backend.conf'
 MAX_CHAIN = 16384
@@ -251,6 +273,8 @@ def _check_request(value, operation):
     local = value.get('schema') == LOCAL_REQUEST
     if local:
         static.add('provisioning')
+        if 'renewalDay' in value:
+            static.add('renewalDay')
     else:
         static.update(('dashboardHosts', 'dashboardHttpsPorts'))
     if online:
@@ -280,12 +304,14 @@ def _check_request(value, operation):
         fail()
     if local:
         source = value['provisioning']
+        renewal_day = value.get('renewalDay')
         if (config != _local_profile() or value['mode'] != 'local' or type(source) is not dict
                 or set(source) != {'selectionDirectory', 'hostCopySha256'}
                 or not hash_value(source['hostCopySha256']) or type(source['selectionDirectory']) is not str
                 or not 1 <= len(source['selectionDirectory']) <= 4096
                 or not Path(source['selectionDirectory']).is_absolute()
-                or _local_operation(source, previous) != operation):
+                or ('renewalDay' in value and (type(renewal_day) is not int or renewal_day < 0 or previous is None))
+                or _local_operation(source, previous, renewal_day) != operation):
             fail()
         return value
     dashboard, ports = value['dashboardHosts'], value['dashboardHttpsPorts']
@@ -351,8 +377,17 @@ def verify_listener_route(request, origin, port):
     return mode
 
 
-def _local_operation(source, previous=None):
-    return digest(encoded([LOCAL_REQUEST, _local_profile(), source, previous]))
+def _local_operation(source, previous=None, renewal_day=None):
+    identity = [LOCAL_REQUEST, _local_profile(), source, previous]
+    if renewal_day is not None:
+        identity.append(renewal_day)
+    return digest(encoded(identity))
+
+
+def _local_source(selection, copy_sha):
+    if not hash_value(copy_sha) or not selection.is_absolute():
+        fail()
+    return {'selectionDirectory': str(selection), 'hostCopySha256': copy_sha}
 
 
 @contextmanager
@@ -485,24 +520,28 @@ def _online_site(plan, copied, dashboard, config):
     return daemon, names, [ports['https']]
 
 
-def _prior_link(root):
+def _prior_link(root, *, name='active', directory='generations'):
     try:
-        info = os.stat('active', dir_fd=root.fd, follow_symlinks=False)
+        info = os.stat(name, dir_fd=root.fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
     if not stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
         fail()
-    value = os.readlink('active', dir_fd=root.fd)
-    if not re.fullmatch(r'generations/[a-f0-9]{64}', value):
+    value = os.readlink(name, dir_fd=root.fd)
+    parent, separator, generation = value.partition('/')
+    if parent != directory or not separator or not hash_value(generation):
         fail()
-    return value.split('/')[1]
+    return generation
 
 
-def _select(root, generation, previous):
-    if not hash_value(generation) or previous is not None and not hash_value(previous) or _prior_link(root) != previous:
+def _select(root, generation, previous, *, name='active', directory='generations'):
+    def current():
+        return _prior_link(root, name=name, directory=directory)
+
+    if not hash_value(generation) or previous is not None and not hash_value(previous) or current() != previous:
         fail()
-    destination = f'generations/{generation}'
-    pending = '.active.pending'
+    destination = f'{directory}/{generation}'
+    pending = f'.{name}.pending'
     try:
         os.symlink(destination, pending, dir_fd=root.fd)
         os.fsync(root.fd)
@@ -511,12 +550,28 @@ def _select(root, generation, previous):
     info = os.stat(pending, dir_fd=root.fd, follow_symlinks=False)
     root.verify()
     if (not stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-            or os.readlink(pending, dir_fd=root.fd) != destination or _prior_link(root) != previous):
+            or os.readlink(pending, dir_fd=root.fd) != destination or current() != previous):
         fail()
-    os.replace(pending, 'active', src_dir_fd=root.fd, dst_dir_fd=root.fd)
+    os.replace(pending, name, src_dir_fd=root.fd, dst_dir_fd=root.fd)
     os.fsync(root.fd)
-    if _prior_link(root) != generation:
+    if current() != generation:
         fail()
+
+
+def _discard_pending_selection(root,generation,current,*,name,directory):
+    pending = f'.{name}.pending'
+    try:
+        info = os.stat(pending,dir_fd=root.fd,follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    root.verify()
+    if (not stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or os.readlink(pending,dir_fd=root.fd) != f'{directory}/{generation}'
+            or _prior_link(root,name=name,directory=directory) != current
+            or seal(os.stat(pending,dir_fd=root.fd,follow_symlinks=False)) != seal(info)):
+        fail()
+    os.unlink(pending,dir_fd=root.fd)
+    os.fsync(root.fd)
 
 
 def _absence(directory, name):
@@ -716,20 +771,24 @@ class EdgeSystem:
                     'NeedDaemonReload': 'no', 'DynamicUser': 'yes', 'User': 'orbis-sentinel-https',
                     'Group': 'orbis-sentinel-https', 'NoNewPrivileges': 'yes', 'CapabilityBoundingSet': '',
                     'ProtectHome': 'yes', 'ProtectSystem': 'strict'}
+        launcher = package['launcher']
+        adopted = False
         if attachment is not None:
             if type(attachment) is not EdgeAttachment:
                 fail()
             attachment.verify_files()
-            expected['DropInPaths'] = str(attachment.dropin)
+            expected['DropInPaths'] = ' '.join(map(str,attachment.dropin_paths))
+            launcher = attachment.launcher
+            adopted = attachment.runtime is not None
         command = re.fullmatch(
             r'\{ path=/usr/bin/python3 ; argv\[\]=([^;\r\n]+) ; ignore_errors=no'
             r'(?: ; start_time=\[[^\[\];{}\r\n]+\] ; stop_time=\[[^\[\];{}\r\n]+\]'
             r' ; pid=[0-9]+ ; code=[^;{}\r\n]+ ; status=[^;{}\r\n]+)? \}',
             service['ExecStart'])
-        launch = f'/usr/bin/python3 -I {package["launcher"]} --recovery-https-edge'
+        launch = f'/usr/bin/python3 -I {launcher} --recovery-https-edge'
         literal = '/usr/bin/python3 -I ${ORBIS_SENTINEL_EDGE_RUNTIME} --recovery-https-edge'
         if (any(service[key] != item for key, item in expected.items()) or command is None
-                or command[1] not in (literal, launch)):
+                or command[1] not in ((launch,) if adopted else (literal, launch))):
             fail()
         # PID 1 can clear ExecStatus during daemon-reload while the worker stays live.
         return {**service, 'ExecStart': launch}
@@ -852,25 +911,36 @@ def _runtime_closure_path(binding):
     return STATE / RUNTIME_CLOSURES / (binding['packageSha256'] + '.json')
 
 
+def _edge_package_binding(installation):
+    members = installation['files']
+    if not set(EDGE_PACKAGE_MEMBERS) <= members.keys():
+        fail()
+    return {'version':installation['version'],'packageSha256':installation['sha256'],
+            'sourceCommit':installation['sourceCommit'],
+            'profileSha256':digest(encoded({name:members[name] for name in EDGE_PACKAGE_MEMBERS}))}
+
+
 def _retained_runtime(pins, binding, *, require_launcher=False):
     """Read the exact previously installed payload for this recovery approval."""
     path = _runtime_closure_path(binding)
     body = _read_fixed(pins, path, 0o600, maximum=publisher.MAX_FILE, optional=True)
     if body is None:
-        return None
-    evidence = _canonical(body)
-    activation = evidence.get('activationId')
-    if not isinstance(activation, str) or not re.fullmatch(r'[a-f0-9]{32}', activation):
-        fail()
-    # Keep the proof anchored to an immutable result across collector activation.
-    outcome = _read_fixed(pins, publisher.STATE / ('result-' + activation + '.json'), 0o600,
-                          maximum=publisher.MAX_FILE)
-    if digest(outcome) != evidence.get('activationSha256'):
-        fail()
-    registered = publisher._producer(pins, recorded=evidence)
+        registered = publisher._archived_producer(pins,binding['version'],binding['packageSha256'],binding['sourceCommit'])
+        if registered is None:
+            return None
+    else:
+        evidence = _canonical(body)
+        activation = evidence.get('activationId')
+        if not isinstance(activation, str) or not re.fullmatch(r'[a-f0-9]{32}', activation):
+            fail()
+        # Keep the proof anchored to an immutable result across collector activation.
+        outcome = _read_fixed(pins, publisher.STATE / ('result-' + activation + '.json'), 0o600,
+                              maximum=publisher.MAX_FILE)
+        if digest(outcome) != evidence.get('activationSha256'):
+            fail()
+        registered = publisher._producer(pins, recorded=evidence)
     installed = registered['installation']
-    if ((installed['version'], installed['sha256'], installed['sourceCommit'])
-            != (binding['version'], binding['packageSha256'], binding['sourceCommit'])):
+    if _edge_package_binding(installed) != binding:
         fail()
     if require_launcher:
         publisher._running_from(publisher.ROOT / 'releases' / installed['version'])
@@ -884,25 +954,214 @@ def _retain_runtime(root, package):
         return
     binding = package['binding']
     with _subdirectory(root, RUNTIME_CLOSURES, create=True), closing(publisher._Pins()) as pins:
-        if _retained_runtime(pins, binding) is not None:
+        if os.path.lexists(_runtime_closure_path(binding)):
+            if _retained_runtime(pins, binding) is None:
+                fail()
             return
+        if _edge_package_binding(publisher._producer(pins,recorded=evidence)['installation']) != binding:
+            fail()
         activation = evidence['activationId']
-        body = pins.file(publisher.STATE / 'activation.json', publisher.MAX_FILE, 0o600)
+        outcome = publisher.STATE / ('result-' + activation + '.json')
+        body = _read_fixed(pins,outcome,0o600,maximum=publisher.MAX_FILE,optional=True)
+        if body is None:
+            body = _read_fixed(pins,publisher.STATE/'activation.json',0o600,maximum=publisher.MAX_FILE)
         if digest(body) != evidence['activationSha256']:
             fail()
         pins.verify()
-        _new_file(publisher.STATE / ('result-' + activation + '.json'), body, 0o600)
+        _new_file(outcome,body,0o600)
         _new_file(_runtime_closure_path(binding), encoded(evidence), 0o600)
         pins.verify()
 
 
-def retained_transport_runtime(pins, *, renewal=False):
-    """Resolve only the installed package that owns the approved recovery transport."""
+def _runtime_override(launcher, arguments):
+    command = ('/usr/bin/python3','-I',launcher,*arguments)
+    if any(not part or any(ord(char) <= 32 or ord(char) >= 127 or char in '\\"\'%$' for char in part) for part in command):
+        fail()
+    return ('[Service]\nExecStart=\nExecStart='+' '.join(command)+'\n').encode('ascii')
+
+
+def _runtime_adoption_record(marker,public_package,listener_plan,successor,edge_body,listener_body):
+    return {'schema':ADOPTED_RUNTIME,'attachmentSha256':digest(marker),'publicPackage':public_package,
+            'listenerPlanSha256':digest(encoded(listener_plan)),'successor':successor,
+            'edgeDropinSha256':digest(edge_body),'listenerDropinSha256':digest(listener_body)}
+
+
+def _adopted_runtime(root,pins,*,verify_overrides=True):
+    """Verify the selected launchers without changing the original approvals."""
+    from . import bootstrap_source, recovery_listener_install as listener
+    _absence(root,'.'+RUNTIME_ADOPTION+'.pending')
+    body = _read_fixed(pins,root.path/RUNTIME_ADOPTION,0o600,optional=True)
+    if body is None:
+        def absent():
+            _absence(root,RUNTIME_ADOPTION)
+            _absence(root,'.'+RUNTIME_ADOPTION+'.pending')
+
+        pins.held_checks.append(absent)
+        return None
+    record = _canonical(body)
+    marker_raw = _read_fixed(pins,root.path/ATTACHMENT,0o600)
+    marker = _canonical(marker_raw)
+    operation, generation = marker.get('operationId'),marker.get('generation')
+    if not hash_value(operation) or not hash_value(generation) or not hash_value(marker.get('installationId')):
+        fail()
+    anchor = _canonical(_read_fixed(pins,root.path/ATTACHMENTS/operation/'public.json',0o600))
+    if anchor.get('generation') != generation or not hash_value(anchor.get('receiptSha256')):
+        fail()
+    public_dir = root.path/'operations'/generation
+    request_body = _read_fixed(pins,public_dir/'request.json',0o600,maximum=65536)
+    request = _check_request(_canonical(request_body),generation)
+    review_body = _read_fixed(pins,public_dir/'review.json',0o600,maximum=65536)
+    review = _canonical(review_body)
+    approval_body = _read_fixed(pins,public_dir/'approval.json',0o600)
+    _approve(_canonical(approval_body),request,digest(review_body))
+    public_intent = _binding(request,(review_body,approval_body))
+    intent_body = _read_fixed(pins,public_dir/'intent.json',0o600)
+    facts_body = _read_fixed(pins,public_dir/'credential-generation.json',0o600)
+    complete = _read_fixed(pins,public_dir/'complete.json',0o600)
+    if (digest(complete) != anchor['receiptSha256'] or intent_body != encoded(public_intent)
+            or complete != encoded(_result(public_intent,request,_canonical(facts_body)))
+            or review.get('schema') != REVIEW or review.get('requestSha256') != digest(request_body)
+            or request['installationId'] != marker['installationId']
+            or request['schema'] not in RENEWABLE_INGRESS):
+        fail()
+    namespace = bootstrap_source.HOST_STATE/'installations'/digest(os.fsencode(request['root']))
+    planned = namespace/listener.OPERATIONS/operation
+    plan_raw = _read_fixed(pins,planned/'review.json',0o600,maximum=65536)
+    plan = _canonical(plan_raw)
+    approval = _canonical(_read_fixed(pins,planned/'approval.json',0o600))
+    listener._approval(approval,plan,digest(plan_raw))
+    if (plan.get('schema') != listener.BUILTIN_PLAN or plan.get('operationId') != operation
+            or plan.get('markerSha256') != marker['markerSha256'] or plan['scope']['installationId'] != marker['installationId']
+            or plan['transport']['origin']['publicEdge'] != anchor or plan['transport']['pairId'] != marker['pairId']
+            or digest(_read_fixed(pins,listener.SETUP_CONFIG,0o600)) != plan['markerSha256']
+            or digest(_read_fixed(pins,listener.RECOVERY_CONFIG,0o600)) != plan['configSha256']
+            or digest(_read_fixed(pins,listener.floor.RECOVERY_ENV,0o600)) != plan['environmentSha256']
+            or digest(_read_fixed(pins,listener.floor.RECOVERY_UNIT,0o644)) != plan['unitSha256']):
+        fail()
+    previous = record.get('previousRuntimeSha256')
+    selected = _runtime_candidate(pins,marker_raw,plan,review['package'],record.get('successor'),previous=previous)
+    if selected is None or body != selected.receipt:
+        fail()
+    if previous is not None:
+        _read_runtime_predecessor(root,pins,record)
+    if verify_overrides:
+        if (_read_fixed(pins,selected.edge_path,0o644) != selected.edge_body
+                or _read_fixed(pins,selected.listener_path,0o644) != selected.listener_body
+                or pins.children(selected.listener_path.parent,None) != {RUNTIME_DROPIN}):
+            fail()
+    pins.held_checks.append(lambda: _absence(root,'.'+RUNTIME_ADOPTION+'.pending'))
+    return selected
+
+
+def _runtime_candidate(pins,marker,plan,public_binding,successor,*,previous=None):
+    from . import recovery_listener_install as listener
+    from .credential_floor import _version_order
+
+    old = _retained_runtime(pins,public_binding)
+    new = _retained_runtime(pins,successor)
+    if old is None or new is None:
+        return None
+    target = new['installation']
+    binding = _edge_package_binding(target)
+    if (_version_order(binding['version']) <= _version_order(public_binding['version'])
+            or _version_order(binding['version']) <= _version_order(plan['runtime']['version'])
+            or target['files'].get(LISTENER_UNIT_MEMBER,{}).get('sha256') != plan['unitSha256']
+            or any(target['files'][member] != old['installation']['files'][member] for member in EDGE_PACKAGE_MEMBERS[:2])):
+        return None
+    launcher = str(publisher.ROOT/'releases'/binding['version']/'bin/orbis-sentinel')
+    edge_path = UNIT_ROOT/(SERVICE+'.d')/RUNTIME_DROPIN
+    listener_path = listener.floor.RECOVERY_UNIT.parent/(listener.floor.RECOVERY_UNIT.name+'.d')/RUNTIME_DROPIN
+    edge_body = _runtime_override(launcher,('--recovery-https-edge',))
+    listener_body = _runtime_override(launcher,('--recovery-profile',str(listener.RECOVERY_CONFIG)))
+    record = _runtime_adoption_record(marker,public_binding,plan,binding,edge_body,listener_body)
+    if previous is not None:
+        if not hash_value(previous):
+            fail()
+        record['previousRuntimeSha256'] = previous
+    return SimpleNamespace(launcher=launcher,edge_path=edge_path,listener_path=listener_path,binding=binding,
+                           listener_plan_sha256=digest(encoded(plan)),public_package=public_binding,
+                           edge_body=edge_body,listener_body=listener_body,receipt=encoded(record))
+
+
+def _read_runtime_predecessor(root,pins,record):
+    from .credential_floor import _version_order
+
+    identity = record['previousRuntimeSha256']
+    if not hash_value(identity):
+        fail()
+    body = _read_fixed(pins,root.path/RUNTIME_SWITCH/RUNTIME_HISTORY/(identity+'.json'),0o600)
+    previous = _canonical(body)
+    if (digest(body) != identity or previous.get('schema') != ADOPTED_RUNTIME
+            or any(previous.get(name) != record[name] for name in ('attachmentSha256','listenerPlanSha256','publicPackage'))
+            or _version_order(previous['successor']['version']) >= _version_order(record['successor']['version'])):
+        fail()
+    return previous
+
+
+def _renewal_pending(root,name):
+    if not os.path.lexists(root.path/name):
+        return False
+    with _subdirectory(root,name) as journal:
+        candidates = tuple(publisher._exists(journal.fd,file) for file in ('candidate.json','.candidate.json.pending'))
+        if all(candidates):
+            fail()
+        journal.verify()
+        return any(candidates)
+
+
+def _maintenance_route(root,pins):
+    marker = _read_fixed(pins,root.path/ATTACHMENT,0o600,optional=True)
+    if marker is None:
+        return None
+    attachment = _canonical(marker)
+    schema = attachment.get('schema')
+    if schema not in (ATTACH_SCHEMA,*RENEWABLE_ATTACHMENTS):
+        return None
+    schema = _renewal_layout(root,pins,marker)
+    if schema not in RENEWABLE_ATTACHMENTS:
+        return None
+    active = _prior_link(root)
+    if not hash_value(active) or not hash_value(attachment.get('operationId')):
+        fail()
+    request = _check_request(_canonical(_read_fixed(
+        pins,root.path/'operations'/active/'request.json',0o600,maximum=65536)),active)
+    route = request['schema']
+    if route not in RENEWABLE_INGRESS or attachment.get('installationId') != request['installationId']:
+        fail()
+    if route == TAILSCALE_REQUEST and schema != BUNDLED_ATTACH_SCHEMA:
+        return None
+    local_pending = _renewal_pending(root,LOCAL_RENEWAL)
+    tailnet_pending = _renewal_pending(root,'automatic-renewal')
+    private_pending = _renewal_pending(root,PRIVATE_RENEWAL)
+    if (local_pending and tailnet_pending or private_pending and (local_pending or tailnet_pending)
+            or local_pending and route != LOCAL_REQUEST or tailnet_pending and route != TAILSCALE_REQUEST
+            or private_pending and schema != BUNDLED_ATTACH_SCHEMA):
+        fail()
+    return attachment,route,local_pending,tailnet_pending,schema
+
+
+def retained_transport_runtime(pins, *, renewal=False, local_renewal=False, private_renewal=False, maintenance=False):
+    """Hold the approved package for relay and the selected implementation for renewal."""
+    selectors = (local_renewal,private_renewal,maintenance)
+    if sum(selectors) > 1 or any(selectors) and not renewal:
+        fail()
     if renewal and not os.path.lexists(STATE / ATTACHMENT) and not os.path.lexists(STATE / ('.'+ATTACHMENT+'.pending')):
         return None
     with PrivateDirectory(STATE) as root:
         active = _prior_link(root)
-        generation, previous_receipt = _renewal_predecessor(root, active) if renewal else (active, None)
+        if maintenance:
+            scope = _maintenance_route(root,pins)
+            if scope is None:
+                return None
+            _,route,local_pending,tailnet_pending,_ = scope
+            generation,previous_receipt = (_local_renewal_predecessor(root,active) if local_pending else
+                                           _renewal_predecessor(root,active) if tailnet_pending else (active,None))
+        elif local_renewal:
+            generation, previous_receipt = _local_renewal_predecessor(root, active)
+        elif not private_renewal:
+            generation, previous_receipt = _renewal_predecessor(root, active) if renewal else (active, None)
+        else:
+            generation, previous_receipt = active,None
         if not renewal:
             for name in ('writer-fence.json', '.writer-fence.json.pending', '.active.pending'):
                 _absence(root, name)
@@ -911,7 +1170,14 @@ def retained_transport_runtime(pins, *, renewal=False):
         operation = root.path / 'operations' / generation
         request_raw = _read_fixed(pins, operation / 'request.json', 0o600)
         request = _check_request(_canonical(request_raw), generation)
-        if renewal and request['schema'] != TAILSCALE_REQUEST and previous_receipt is None:
+        expected_schema = LOCAL_REQUEST if local_renewal else TAILSCALE_REQUEST
+        if maintenance:
+            expected_schema = route
+        elif private_renewal:
+            if request['schema'] not in RENEWABLE_INGRESS:
+                return None
+            expected_schema = request['schema']
+        if renewal and request['schema'] != expected_schema and previous_receipt is None:
             return None
         reviewed = _read_fixed(pins, operation / 'review.json', 0o600)
         approved = _read_fixed(pins, operation / 'approval.json', 0o600)
@@ -920,13 +1186,24 @@ def retained_transport_runtime(pins, *, renewal=False):
         intent = _binding(request, (reviewed, approved))
         facts = _canonical(_read_fixed(pins, root.path / 'generations' / generation / 'facts.json', 0o600))
         receipt = _read_fixed(pins, operation / 'complete.json', 0o600)
-        if (request['schema'] != TAILSCALE_REQUEST or review.get('schema') != REVIEW
+        if (request['schema'] != expected_schema or review.get('schema') != REVIEW
                 or review.get('requestSha256') != digest(request_raw)
                 or previous_receipt is not None and digest(receipt) != previous_receipt
                 or _read_fixed(pins, operation / 'intent.json', 0o600) != encoded(intent)
                 or receipt != encoded(_result(intent, request, facts))):
             fail()
-        runtime = _retained_runtime(pins, review['package'], require_launcher=True)
+        adopted = _adopted_runtime(root,pins) if renewal else None
+        if adopted is not None and adopted.public_package != review['package']:
+            fail()
+        executable = adopted.binding if adopted is not None else review['package']
+        runtime = _retained_runtime(pins, executable, require_launcher=True)
+        if runtime is None:
+            # Installations created before runtime retention can still use
+            # their approved package while it is the installed runtime.
+            publisher._activation_lock(pins)
+            runtime = publisher._producer(pins)
+            if _edge_package_binding(runtime['installation']) != executable:
+                fail()
         pins.verify()
         if _prior_link(root) != active:
             fail()
@@ -984,6 +1261,29 @@ def _renewal_predecessor(root, active):
     return before['generation'], before['receiptSha256']
 
 
+def _local_renewal_predecessor(root, active):
+    candidate = None
+    if os.path.lexists(root.path / LOCAL_RENEWAL):
+        with _subdirectory(root, LOCAL_RENEWAL) as journal:
+            candidate = _read(journal, 'candidate.json', optional=True)
+    if candidate is None:
+        for name in ('writer-fence.json', '.writer-fence.json.pending', '.active.pending'):
+            _absence(root, name)
+        return active, None
+    request = _canonical(candidate)
+    operation = request.get('operationId')
+    if not hash_value(operation) or request.get('schema') != LOCAL_REQUEST or 'renewalDay' not in request:
+        fail()
+    previous = _check_request(request, operation)['previous']
+    if active not in (operation, previous['generation']):
+        fail()
+    for name in ('writer-fence.json', '.writer-fence.json.pending'):
+        fence = _read(root, name, optional=True)
+        if fence is not None and _canonical(fence).get('operationId') != operation:
+            fail()
+    return previous['generation'], previous['receiptSha256']
+
+
 def _validate_retained(directory, request, metadata):
     hashes = {'certificateSha256', 'publicKeySha256', 'chainSha256'}
     if (set(metadata) != hashes | {'trustSha256', 'leafExpiresAtSec'}
@@ -1006,7 +1306,477 @@ def _validate_retained(directory, request, metadata):
     server_context(str(directory.path / 'chain.pem'), str(directory.path / 'key.pem'), hostname)
 
 
-def _attachment_source(root, request, package, pins):
+def _role_paths(packet):
+    from .recovery_backend_tls import AUTHORITY_ROOT
+    from .recovery_https_edge import PAIR_SCHEMA, SUCCESSOR_PAIR_SCHEMA
+
+    schema = packet.get('schema')
+    if schema not in (PAIR_SCHEMA,SUCCESSOR_PAIR_SCHEMA):
+        fail()
+    identifier = packet.get('generationId') if schema == SUCCESSOR_PAIR_SCHEMA else packet.get('pairId')
+    if not hash_value(identifier):
+        fail()
+    directory = AUTHORITY_ROOT/identifier
+    return directory/'ca.pem',directory/'client.pem',directory/'client-key.pem'
+
+
+def _backend_hashes(credential):
+    packet = _canonical(credential)
+    names = ('caFileSha256','clientFileSha256','clientKeySha256')
+    hashes = tuple(packet.get(name) for name in names)
+    if not all(hash_value(item) for item in hashes):
+        fail()
+    return (digest(credential),*hashes)
+
+
+def _bundle_path(generation,identifier):
+    if not hash_value(identifier):
+        fail()
+    return generation/BACKEND_BUNDLES/identifier
+
+
+def _verify_backend_bundle(pins,generation,credential):
+    expected = _backend_hashes(credential)
+    directory = _bundle_path(generation,expected[0])
+    pins.directory(generation,0o700)
+    pins.directory(directory.parent,0o700)
+    if (pins.children(directory,0o700) != set(BACKEND_FILES)
+            or any(pins.directories[parent][2] != pins.directories[generation][2] for parent in (directory.parent,directory))):
+        fail()
+    for name, sha, limit in zip(BACKEND_FILES,expected,(4096,MAX_KEY,MAX_KEY,MAX_KEY)):
+        if digest(_read_fixed(pins,directory/name,0o600,maximum=limit)) != sha:
+            fail()
+
+
+def _verify_selected_backend(pins,generation,schema,credential):
+    if schema == SELECTED_ATTACH_SCHEMA:
+        path = generation/SELECTED_ATTACH_CREDENTIAL
+        if (_read_fixed(pins,path,0o600) != credential
+                or _read_fixed(pins,path.with_name('.'+path.name+'.pending'),0o600,optional=True) is not None):
+            fail()
+        return
+    if schema != BUNDLED_ATTACH_SCHEMA:
+        fail()
+    identifier = digest(credential)
+    fd = pins.directory(generation,0o700)
+
+    def link():
+        selected = os.stat(BACKEND_SELECTOR,dir_fd=fd,follow_symlinks=False)
+        if (not stat.S_ISLNK(selected.st_mode) or selected.st_uid != os.fstat(fd).st_uid or selected.st_nlink != 1
+                or os.readlink(BACKEND_SELECTOR,dir_fd=fd) != f'{BACKEND_BUNDLES}/{identifier}'
+                or publisher._exists(fd,'.'+BACKEND_SELECTOR+'.pending')):
+            fail()
+        return seal(selected)
+
+    identity = link()
+    _verify_backend_bundle(pins,generation,credential)
+
+    def verify():
+        if link() != identity:
+            fail()
+
+    pins.held_checks.append(verify)
+
+
+def _stage_backend_bundle(generation,credential,authorize):
+    """Create one immutable edge credential directory for both TLS identities."""
+    packet = _canonical(credential)
+    expected = _backend_hashes(credential)
+    identifier = expected[0]
+    with (closing(publisher._Pins()) as sources,
+          _subdirectory(generation,BACKEND_BUNDLES,create=True) as bundles,
+          _subdirectory(bundles,identifier,create=True) as directory):
+        role = tuple(_read_fixed(sources,path,0o600,maximum=MAX_KEY) for path in _role_paths(packet))
+        if tuple(digest(item) for item in role) != expected[1:]:
+            fail()
+        for name, body in zip(BACKEND_FILES,(credential,*role)):
+            authorize()
+            sources.verify()
+            _exact_component(directory,name,body)
+        if set(os.listdir(directory.fd)) != set(BACKEND_FILES):
+            fail()
+        sources.verify()
+        directory.verify()
+    return identifier
+
+
+def _prepare_selected_backend(generation,schema,credential,authorize):
+    if schema == SELECTED_ATTACH_SCHEMA:
+        _exact_component(generation,SELECTED_ATTACH_CREDENTIAL,credential)
+        return
+    if schema != BUNDLED_ATTACH_SCHEMA:
+        fail()
+    identifier = _stage_backend_bundle(generation,credential,authorize)
+    authorize()
+    current = _prior_link(generation,name=BACKEND_SELECTOR,directory=BACKEND_BUNDLES)
+    if current is None:
+        _select(generation,identifier,None,name=BACKEND_SELECTOR,directory=BACKEND_BUNDLES)
+    elif current != identifier:
+        fail()
+    with closing(publisher._Pins()) as pins:
+        _verify_selected_backend(pins,generation.path,schema,credential)
+        pins.verify()
+
+
+def _same_backend_owner(original, packet):
+    fields = ('operationId','installationId','pairId','pairSha256','markerSha256','origin','listenPort','profileSha256')
+    return all(packet.get(name) == original[name] for name in fields)
+
+
+def _private_commit(root,pins,marker_raw,original,*,allow_pending=False,migration=None):
+    """Resolve the last completed private rotation under the original attachment approval."""
+    if _canonical(marker_raw)['schema'] != BUNDLED_ATTACH_SCHEMA and migration is None:
+        return None,original
+    path = root.path/PRIVATE_RENEWAL
+    if not os.path.lexists(path):
+        return None,original
+    fd = pins.directory(path,0o700)
+    scope = SimpleNamespace(fd=fd,path=path)
+    if not allow_pending:
+        _absence(scope,'candidate.json')
+        _absence(scope,'.candidate.json.pending')
+        _absence(scope,'.active.pending')
+    active = _prior_link(scope)
+    previous = pins.children(path,0o700)
+    if active is None:
+        if 'selected-required.json' in previous:
+            fail()
+        return None,original
+    packet = _retained_private_packet(pins,path,active,marker_raw,original)
+
+    def check_link():
+        if _prior_link(scope) != active:
+            fail()
+
+    pins.held_checks.append(check_link)
+    return active,packet
+
+
+def _retained_private_packet(pins,path,identifier,marker_raw,original):
+    from .recovery_https_edge import SUCCESSOR_PAIR_SCHEMA
+
+    if identifier is None:
+        return original
+    if not hash_value(identifier):
+        fail()
+    body = _read_fixed(pins,path/'generations'/identifier/'commit.json',0o600,maximum=16384)
+    selected = _canonical(body)
+    packet = selected.get('packet')
+    if (set(selected) != {'schema','attachmentSha256','packet','previous','transactionSha256'}
+            or selected['schema'] != PRIVATE_BACKEND or selected['attachmentSha256'] != digest(marker_raw)
+            or digest(body) != identifier or not hash_value(selected['transactionSha256'])
+            or selected['previous'] is not None and not hash_value(selected['previous'])
+            or type(packet) is not dict or packet.get('schema') != SUCCESSOR_PAIR_SCHEMA
+            or not _same_backend_owner(original,packet) or packet.get('publicLeafSha256') != original['publicLeafSha256']
+            or not all(hash_value(packet.get(name)) for name in ('generationId','materialSha256'))
+            or packet['generationId'] == original['pairId'] or packet['materialSha256'] == original['pairSha256']):
+        fail()
+    transaction = path/'operations'/selected['transactionSha256']
+    if (_read_fixed(pins,transaction/'verified.json',0o600,maximum=16384) != body
+            or _read_fixed(pins,transaction/'switch.json',0o600,maximum=16384) != body
+            or _read_fixed(pins,transaction/'rollback.json',0o600,optional=True) is not None):
+        fail()
+    return packet
+
+
+def _effective_backend(root,pins,marker_raw,original,*,migration=None):
+    return _private_commit(root,pins,marker_raw,original,migration=migration)[1]
+
+
+def _restored_private_edge(root,pins,marker_raw,*,migration=None):
+    directory = root.path/PRIVATE_RENEWAL
+    if (migration is None and _canonical(marker_raw)['schema'] != BUNDLED_ATTACH_SCHEMA) or not os.path.lexists(directory):
+        return False
+    body = _read_fixed(pins,directory/'rollback-verified.json',0o600,optional=True)
+    if body is None:
+        return False
+    record = _canonical(body)
+    operation = record.get('transactionSha256')
+    if (record != {'attachmentSha256':digest(marker_raw),'transactionSha256':operation}
+            or not hash_value(operation)):
+        fail()
+    journal = directory/'operations'/operation
+    selected = _read_fixed(pins,journal/'rolled-back.json',0o600,maximum=16384)
+    restore = _canonical(selected)
+    if (_read_fixed(pins,journal/'rollback.json',0o600,maximum=16384) != selected
+            or _read_fixed(pins,journal/'verified.json',0o600,optional=True) is not None
+            or restore.get('schema') != PRIVATE_BACKEND or restore.get('attachmentSha256') != digest(marker_raw)
+            or restore.get('transactionSha256') != operation):
+        fail()
+    return True
+
+
+def _credential_for_leaf(packet, leaf):
+    return encoded({**packet,'publicLeafSha256':leaf})
+
+
+def _backend_dropin(root, schema, packet):
+    active = root/'active'
+    if schema == BUNDLED_ATTACH_SCHEMA:
+        paths = tuple(active/BACKEND_SELECTOR/name for name in BACKEND_FILES)
+    elif schema in (ATTACH_SCHEMA,SELECTED_ATTACH_SCHEMA):
+        source = (active/SELECTED_ATTACH_CREDENTIAL if schema == SELECTED_ATTACH_SCHEMA
+                  else root/ATTACHMENTS/packet['operationId']/'edge.json')
+        paths = (source,*_role_paths(packet))
+    else:
+        fail()
+    return ('[Service]\n'+''.join(f'LoadCredential={name}:{path}\n' for name,path in zip(BACKEND_FILES,paths))).encode('ascii')
+
+
+def _layout_receipt(root,marker_raw,packet,public):
+    return {'schema':MIGRATED_LAYOUT,'attachmentSha256':digest(marker_raw),'public':public,
+            'dropinSha256':digest(_backend_dropin(root.path,BUNDLED_ATTACH_SCHEMA,packet)),
+            'credentialSha256':digest(_credential_for_leaf(packet,public['certificateSha256']))}
+
+
+def _migrated_layout(root,pins,marker_raw,packet=None):
+    """Hold the new layout independently of the original paired approval."""
+    _absence(root,'.'+BACKEND_LAYOUT+'.pending')
+    body = _read_fixed(pins,root.path/BACKEND_LAYOUT,0o600,optional=True)
+    if body is None:
+        def still_unmigrated():
+            _absence(root,BACKEND_LAYOUT)
+            _absence(root,'.'+BACKEND_LAYOUT+'.pending')
+
+        pins.held_checks.append(still_unmigrated)
+        return None
+    record = _canonical(body)
+    marker = _canonical(marker_raw)
+    schema = marker.get('schema')
+    if schema not in (ATTACH_SCHEMA,SELECTED_ATTACH_SCHEMA) or not hash_value(marker.get('operationId')):
+        fail()
+    if packet is None:
+        packet = _canonical(_read_fixed(pins,root.path/ATTACHMENTS/marker['operationId']/'edge.json',0o600))
+    if (loopback_ingress(packet['origin']) not in RENEWABLE_INGRESS.values()
+            or marker.get('edgeSha256') != digest(encoded(packet))
+            or marker.get('dropinSha256') != digest(_backend_dropin(root.path,schema,packet))):
+        fail()
+    public = record.get('public')
+    if (type(public) is not dict or set(public) != {'generation','receiptSha256','profileSha256','certificateSha256'}
+            or not all(hash_value(value) for value in public.values()) or public['profileSha256'] != packet['profileSha256']
+            or schema == ATTACH_SCHEMA and public['generation'] != marker['generation']):
+        fail()
+    credential = _credential_for_leaf(packet,public['certificateSha256'])
+    if record != _layout_receipt(root,marker_raw,packet,public):
+        fail()
+    origin = root.path/'operations'/public['generation']
+    receipt = _read_fixed(pins,origin/'complete.json',0o600)
+    approved = _canonical(receipt)
+    if (digest(receipt) != public['receiptSha256'] or approved.get('operationId') != public['generation']
+            or approved.get('installationId') != marker['installationId']
+            or any(approved.get(name) != public[name] for name in ('profileSha256','certificateSha256'))):
+        fail()
+    _verify_backend_bundle(pins,root.path/'generations'/public['generation'],credential)
+    pins.held_checks.append(lambda: _absence(root,'.'+BACKEND_LAYOUT+'.pending'))
+    return record
+
+
+def _restored_layout(root,pins,marker_raw):
+    body = _read_fixed(pins,root.path/LAYOUT_MIGRATION/'restored.json',0o600,optional=True)
+    if body is None:
+        return False
+    marker = _canonical(marker_raw)
+    if marker.get('schema') not in (ATTACH_SCHEMA,SELECTED_ATTACH_SCHEMA) or body != _restored_layout_receipt(marker_raw):
+        fail()
+    return True
+
+
+def _restored_layout_receipt(marker_raw):
+    return encoded({'schema':MIGRATED_LAYOUT,'attachmentSha256':digest(marker_raw),
+                    'originalDropinSha256':_canonical(marker_raw)['dropinSha256']})
+
+
+def _replace_layout_file(staged,path,mode,body,previous,authorize):
+    """Replace only the exact held predecessor using a durable staged file."""
+    with closing(publisher._Pins()) as pins:
+        if (_read_fixed(pins,staged,mode) != body
+                or _read_fixed(pins,path,mode,optional=True) != previous):
+            fail()
+        src, dst = pins.directory(staged.parent),pins.directory(path.parent)
+        if pins.directories[staged.parent][2] != pins.directories[path.parent][2]:
+            fail()
+        authorize()
+        pins.verify()
+        if previous is None and publisher._exists(dst,path.name):
+            fail()
+        os.replace(staged.name,path.name,src_dir_fd=src,dst_dir_fd=dst)
+        os.fsync(dst)
+        if src != dst:
+            os.fsync(src)
+
+
+def _staged_member(directory,name,body):
+    current = _read(directory,name,optional=True)
+    pending = _read(directory,'.'+name+'.pending',optional=True)
+    if (current is not None and pending is not None
+            or current not in (None,body) or pending not in (None,body)):
+        fail()
+    return current is not None or pending is not None
+
+
+def _restored_runtime(root,pins,marker):
+    transition,journal,_ = _runtime_transition(root,pins)
+    restored = _read_fixed(pins,journal/'restored.json',0o600,optional=True)
+    if restored is None:
+        return False
+    record = _canonical(restored)
+    if (record.get('schema') != ADOPTED_RUNTIME or record.get('attachmentSha256') != digest(marker)
+            or transition is not None and restored != transition
+            or _read_fixed(pins,journal/'candidate.json',0o600) != restored
+            or _read_fixed(pins,journal/'rollback.json',0o600) != restored):
+        fail()
+    return True
+
+
+def _runtime_switch_pending(root):
+    with closing(publisher._Pins()) as pins:
+        _,_,pending = _runtime_transition(root,pins)
+        pins.verify()
+        return pending
+
+
+def _runtime_transition(root,pins):
+    path = root.path/RUNTIME_SWITCH
+    transition = _read_fixed(pins,path/RUNTIME_TRANSITION,0o600,optional=True)
+    if transition is None:
+        # Legacy journals prepared without a separate transition record.
+        candidate = _read_fixed(pins,path/'candidate.json',0o600,optional=True)
+        pending = _read_fixed(pins,path/'.candidate.json.pending',0o600,optional=True)
+        if candidate is not None and pending is not None:
+            fail()
+        expected = candidate if candidate is not None else pending
+    else:
+        expected = transition
+        path = path/'operations'/digest(transition)
+    if expected is None:
+        return transition,path,False
+    record = _canonical(expected)
+    complete = _read_fixed(pins,root.path/RUNTIME_ADOPTION,0o600,optional=True)
+    restored = _read_fixed(pins,path/'restored.json',0o600,optional=True)
+    if record.get('schema') != ADOPTED_RUNTIME or restored not in (None,expected):
+        fail()
+    if complete == expected:
+        if restored is not None:
+            fail()
+        return transition,path,False
+    previous = record.get('previousRuntimeSha256')
+    if (digest(complete) if complete is not None else None) != previous:
+        fail()
+    if restored is not None and _read_fixed(pins,path/'rollback.json',0o600) != expected:
+        fail()
+    return transition,path,restored is None
+
+
+@contextmanager
+def _begin_runtime_switch(root,previous,target,authorize):
+    with (_subdirectory(root,RUNTIME_SWITCH,create=True) as state,
+          _subdirectory(state,'operations',create=True) as operations,
+          _subdirectory(operations,digest(target.receipt),create=True) as journal):
+        with closing(publisher._Pins()) as pins:
+            recorded,legacy,pending = _runtime_transition(root,pins)
+            if pending and recorded not in (None,target.receipt):
+                fail()
+            pins.verify()
+        if pending and recorded is None:
+            # Finish an already staged first cutover using its original journal.
+            if legacy != state.path or previous is not None:
+                fail()
+            yield state
+            return
+        if previous is not None:
+            with _subdirectory(state,RUNTIME_HISTORY,create=True) as history:
+                authorize()
+                _exact_component(history,digest(previous.receipt)+'.json',previous.receipt)
+        if recorded != target.receipt:
+            staged = journal.path/RUNTIME_TRANSITION
+            authorize()
+            _new_file(staged,target.receipt,0o600)
+            _replace_layout_file(staged,state.path/RUNTIME_TRANSITION,0o600,target.receipt,recorded,authorize)
+        yield journal
+
+
+def _remove_runtime_file(path,body,authorize):
+    with closing(publisher._Pins()) as pins:
+        current = _read_fixed(pins,path,0o644,optional=True)
+        if current is None:
+            return
+        if current != body:
+            fail()
+        directory = pins.directory(path.parent)
+        authorize()
+        pins.verify()
+        os.unlink(path.name,dir_fd=directory)
+        os.fsync(directory)
+
+
+def _set_runtime_overrides(old,target,authorize,*,restore):
+    preceding = getattr(old,'runtime',None)
+    files = ((target.edge_path,target.edge_body,getattr(preceding,'edge_body',None),{old.dropin.name}),
+             (target.listener_path,target.listener_body,getattr(preceding,'listener_body',None),set()))
+    existing = {}
+    with closing(publisher._Pins()) as pins:
+        for path,body,previous,required in files:
+            if not os.path.lexists(path.parent):
+                if required or previous is not None:
+                    fail()
+                continue
+            names = pins.children(path.parent,None)
+            if names not in (required,required | {path.name}):
+                fail()
+            installed = _read_fixed(pins,path,0o644,optional=True)
+            if installed not in (previous,body):
+                fail()
+            existing[path] = installed
+        authorize()
+        pins.verify()
+    for path,body,previous,_ in files:
+        staged = path.parent.parent/('.'+path.parent.name+'-runtime-'+digest(body))
+        if restore:
+            for owned in (staged,staged.with_name('.'+staged.name+'.pending')):
+                _remove_runtime_file(owned,body,authorize)
+        wanted = previous if restore else body
+        current = existing.get(path)
+        if wanted is None:
+            _remove_runtime_file(path,body,authorize)
+        elif wanted != current:
+            authorize()
+            _make_protected_directory(path.parent,private=False)
+            temporary = path.parent.parent/('.'+path.parent.name+'-runtime-'+digest(wanted))
+            _new_file(temporary,wanted,0o644)
+            _replace_layout_file(temporary,path,0o644,wanted,current,authorize)
+
+
+def _migration_dropin(attachment,previous,authorize):
+    path, body = attachment.dropin,attachment.bytes()
+    with closing(publisher._Pins()) as pins:
+        if pins.children(path.parent,None) != {entry.name for entry in attachment.dropin_paths}:
+            fail()
+        current = _read_fixed(pins,path,0o644)
+        if current == body:
+            pins.verify()
+            return False
+        if current != previous:
+            fail()
+        # Keep unfinished writes out of the live systemd drop-in directory.
+        staged = UNIT_ROOT/('.'+SERVICE+'-layout-'+digest(body))
+
+        def verify():
+            authorize()
+            pins.verify()
+
+        verify()
+        _new_file(staged,body,0o644)
+        _replace_layout_file(staged,path,0o644,body,previous,verify)
+        return True
+
+
+def _renewal_layout(root,pins,marker_raw):
+    if _migrated_layout(root,pins,marker_raw) is not None:
+        return BUNDLED_ATTACH_SCHEMA
+    return _canonical(marker_raw).get('schema')
+
+
+def _attachment_source(root, request, package, pins, *, private_transition=False):
     """Retain the original setup and its exact approved pair during renewal."""
     from .recovery_listener_install import BUILTIN_MARKER, SETUP_CONFIG
 
@@ -1016,8 +1786,10 @@ def _attachment_source(root, request, package, pins):
         return None
     marker = _canonical(raw)
     previous = request['previous']
-    if (request['schema'] != TAILSCALE_REQUEST or previous is None
-            or marker.get('schema') != SELECTED_ATTACH_SCHEMA or not hash_value(marker.get('operationId'))
+    ingress = RENEWABLE_INGRESS.get(request['schema'])
+    schema = marker.get('schema')
+    if (ingress is None or previous is None
+            or schema not in (ATTACH_SCHEMA,*RENEWABLE_ATTACHMENTS) or not hash_value(marker.get('operationId'))
             or marker.get('installationId') != request['installationId']):
         fail()
     directory = root.path / ATTACHMENTS / marker['operationId']
@@ -1032,7 +1804,7 @@ def _attachment_source(root, request, package, pins):
             or any(packet.get(key) != marker[key] for key in ('operationId','installationId','pairId','pairSha256','markerSha256'))
             or packet.get('publicLeafSha256') != anchor['certificateSha256']
             or packet.get('profileSha256') != anchor['profileSha256']
-            or verify_listener_route(request, packet.get('origin'), packet.get('listenPort')) != TAILSCALE_INGRESS):
+            or verify_listener_route(request, packet.get('origin'), packet.get('listenPort')) != ingress):
         fail()
     setup = _read_fixed(pins, SETUP_CONFIG, 0o600)
     descriptor = _canonical(setup)
@@ -1043,21 +1815,35 @@ def _attachment_source(root, request, package, pins):
         fail()
     base, review, facts, result = _previous(root, request['installationId'], anchor['generation'],
                                            anchor['receiptSha256'], request=request)
-    if (base['schema'] != TAILSCALE_REQUEST or review['package'] != package['binding']
+    if (base['schema'] != request['schema'] or review['package'] != package['binding']
+            or (ingress == LOCAL_INGRESS and base['provisioning'] != request['provisioning'])
             or result['profileSha256'] != anchor['profileSha256'] or facts['certificateSha256'] != anchor['certificateSha256']):
         fail()
-    binding = {'attachmentSha256': digest(raw), 'publicAnchor': anchor}
+    migration = _migrated_layout(root,pins,raw,packet)
+    if schema == ATTACH_SCHEMA and migration is None:
+        fail()
+    original_binding = {'attachmentSha256': digest(raw), 'publicAnchor': anchor}
+    binding = original_binding.copy()
+    if migration is not None or schema == BUNDLED_ATTACH_SCHEMA:
+        binding['attachmentSchema'] = BUNDLED_ATTACH_SCHEMA
+    if schema == BUNDLED_ATTACH_SCHEMA:
+        _verify_backend_bundle(pins,root.path/'generations'/anchor['generation'],packet_raw)
+    elif schema == SELECTED_ATTACH_SCHEMA:
+        _verify_selected_backend(pins,root.path/'generations'/anchor['generation'],schema,packet_raw)
+    effective = packet if private_transition else _effective_backend(root,pins,raw,packet,migration=migration)
     if previous['generation'] != anchor['generation']:
         _, prior_review, prior_facts, prior_result = _previous(
             root, request['installationId'], previous['generation'], previous['receiptSha256'], request=request)
         sealed = root.path / 'operations' / previous['generation'] / ATTACHED_RENEWAL
-        if (prior_review.get('attachedRenewal') != binding or prior_facts['leafExpiresAtSec'] <= facts['leafExpiresAtSec']
-                or _canonical(_read_fixed(pins, sealed, 0o600)) != _attached_result(
-                    binding, prior_result, encoded({**packet, 'publicLeafSha256': prior_facts['certificateSha256']}))):
+        prior_binding = (original_binding if migration is not None and migration['public']['generation'] in
+                         (previous['generation'],request['operationId']) else binding)
+        if (prior_review.get('attachedRenewal') != prior_binding or prior_facts['leafExpiresAtSec'] <= facts['leafExpiresAtSec']
+                or prior_facts['trustSha256'] != facts['trustSha256']):
             fail()
+        _verify_attached_receipt(pins,root.path/'generations'/previous['generation'],sealed,prior_binding,prior_result,packet)
     elif previous['receiptSha256'] != anchor['receiptSha256']:
         fail()
-    return binding, packet
+    return binding, packet, effective
 
 
 def _attached_result(binding, result, credential):
@@ -1065,29 +1851,57 @@ def _attached_result(binding, result, credential):
             'publicReceiptSha256': digest(encoded(result)), 'credentialSha256': digest(credential)}
 
 
-def _validate_attached_selection(root, pins, edge):
+def _verify_attached_receipt(pins,generation,path,binding,result,packet):
+    record = _canonical(_read_fixed(pins,path,0o600))
+    if binding.get('attachmentSchema') == BUNDLED_ATTACH_SCHEMA:
+        bundle = _bundle_path(generation,record.get('credentialSha256'))
+        credential = _read_fixed(pins,bundle/BACKEND_FILES[0],0o600,maximum=4096)
+        contents = _canonical(credential)
+        if (not _same_backend_owner(packet,contents) or contents.get('publicLeafSha256') != result['certificateSha256']
+                or digest(credential) != record['credentialSha256']):
+            fail()
+        _verify_backend_bundle(pins,generation,credential)
+    else:
+        credential = _credential_for_leaf(packet,result['certificateSha256'])
+        _verify_selected_backend(pins,generation,SELECTED_ATTACH_SCHEMA,credential)
+    if record != _attached_result(binding,result,credential):
+        fail()
+    return record
+
+
+def _validate_attached_selection(root, pins, edge, lineage, *, private_transition=False):
     operation = root.path / 'operations' / edge.request['operationId']
     reviewed = _canonical(_read_fixed(pins, operation / 'review.json', 0o600))
     if 'attachedRenewal' not in reviewed:
         return False
-    source = _attachment_source(root, edge.request, edge.package, pins)
-    if source is None or source[0] != reviewed['attachedRenewal']:
+    source = _attachment_source(root,edge.request,edge.package,pins,private_transition=private_transition)
+    if source is None:
         fail()
-    binding, packet = source
+    binding, packet, effective = source
+    marker = _read_fixed(pins,root.path/ATTACHMENT,0o600)
+    migration = _migrated_layout(root,pins,marker,packet)
+    historical = binding.copy()
+    if migration is not None:
+        if migration['public']['generation'] not in lineage:
+            fail()
+        if migration['public']['generation'] == edge.request['operationId']:
+            historical.pop('attachmentSchema')
+    if historical != reviewed['attachedRenewal']:
+        fail()
     result = _canonical(_read_fixed(pins, operation / 'complete.json', 0o600))
-    credential = encoded({**packet, 'publicLeafSha256': edge.facts['certificateSha256']})
-    selected = root.path / 'generations' / edge.request['operationId'] / SELECTED_ATTACH_CREDENTIAL
-    if (_canonical(_read_fixed(pins, operation / ATTACHED_RENEWAL, 0o600)) != _attached_result(binding, result, credential)
-            or _read_fixed(pins, selected, 0o600) != credential
-            or _read_fixed(pins, selected.with_name('.'+selected.name+'.pending'), 0o600, optional=True) is not None
-            or digest(encoded(result)) != edge.reference['receiptSha256']):
+    credential = _credential_for_leaf(effective,edge.facts['certificateSha256'])
+    generation = root.path/'generations'/edge.request['operationId']
+    if digest(encoded(result)) != edge.reference['receiptSha256']:
         fail()
+    _verify_attached_receipt(pins,generation,operation/ATTACHED_RENEWAL,historical,result,packet)
+    if not private_transition:
+        _verify_selected_backend(pins,generation,binding.get('attachmentSchema',SELECTED_ATTACH_SCHEMA),credential)
     return True
 
 
 @contextmanager
 def _held_attachment_generation(root, package, request, facts, result, source, check):
-    binding, packet = source
+    binding, packet, effective = source
     generation_id = request['operationId']
     with (_subdirectory(root, 'generations') as generations,
           _subdirectory(generations, generation_id) as generation,
@@ -1095,8 +1909,11 @@ def _held_attachment_generation(root, package, request, facts, result, source, c
         _validate_retained(generation, request, facts)
         leaf = _read_fixed(pins, generation.path / 'chain.pem', 0o600, maximum=MAX_CHAIN)
         key = _read_fixed(pins, generation.path / 'key.pem', 0o600, maximum=MAX_KEY)
+        trust = (_read_fixed(pins, generation.path / 'trust.pem', 0o600, maximum=MAX_CHAIN)
+                 if request['mode'] == 'local' else None)
         profile_body = _read_fixed(pins, generation.path / 'profile.json', 0o600)
-        if digest(leaf) != facts['chainSha256'] or profile_body != encoded(request['profile']):
+        if (digest(leaf) != facts['chainSha256'] or profile_body != encoded(request['profile'])
+                or (trust is not None and _certificate_sha(trust) != facts['trustSha256'])):
             fail()
         reference = {'generation': generation_id, 'receiptSha256': digest(encoded(result)),
                      'profileSha256': result['profileSha256'], 'certificateSha256': facts['certificateSha256']}
@@ -1109,13 +1926,74 @@ def _held_attachment_generation(root, package, request, facts, result, source, c
             if _prior_link(root) != generation_id or digest(_read(root, ATTACHMENT)) != binding['attachmentSha256']:
                 fail()
 
-        edge = RetainedEdge(package, request, facts, None, reference, verify, key_sha256=digest(key))
-        attachment = EdgeAttachment(packet, edge, root, anchor=binding['publicAnchor'])
+        runtime = _adopted_runtime(root,pins)
+        if runtime is not None and runtime.public_package != package['binding']:
+            fail()
+        edge = RetainedEdge(package, request, facts, trust, reference, verify, key_sha256=digest(key),runtime=runtime)
+        attachment = EdgeAttachment(packet,edge,root,anchor=binding['publicAnchor'],effective=effective)
         if digest(encoded(attachment.value())) != binding['attachmentSha256']:
             fail()
         attachment.verify_files()
         yield attachment
         attachment.verify_files()
+
+
+@contextmanager
+def _held_private_listener(public,reference,marker_raw,packet):
+    from . import bootstrap_source, recovery_listener_install as listener
+
+    request = public.request
+    operation = packet['operationId']
+    namespace_path = bootstrap_source.HOST_STATE/'installations'/digest(os.fsencode(request['root']))
+    with (PrivateDirectory(namespace_path) as namespace,
+          _subdirectory(namespace,listener.OPERATIONS) as operations,
+          _subdirectory(operations,operation) as journal,
+          PrivateFile(journal,'review.json',65536) as reviewed,
+          PrivateFile(journal,'approval.json',16384) as approved,
+          PrivateFile(journal,'intent.json',32768) as source,
+          listener.RecoveryConfig(listener.RECOVERY_CONFIG) as config,
+          PrivateDirectory(Path(config.data['directory'])) as storage,
+          PrivateFile(storage,listener.PAIRED_FILE,32768) as paired_file,
+          closing(publisher._Pins()) as pins):
+        plan = _canonical(reviewed.body)
+        if (plan['schema'] != listener.BUILTIN_PLAN or plan['operationId'] != operation
+                or any(plan['scope'][key] != request[key] for key in ('root','context','daemon','installationId'))
+                or plan['scope']['origin'] != request['profile']['origin']
+                or plan['transport']['origin']['publicEdge'] != reference
+                or plan['transport']['pairId'] != packet['pairId']
+                or plan['markerSha256'] != packet['markerSha256']
+                or plan['configSha256'] != digest(encoded(dict(config.data)))):
+            fail()
+        listener._approval(_canonical(approved.body),plan,digest(reviewed.body))
+        intent = listener._v2_intent(source.body,listener._builtin_plan_intent(plan,reviewed.body,approved.body),plan)
+        paired = _canonical(paired_file.body)
+        result = listener._v2_result(plan,intent,paired)
+        if (intent['phase'] != 'complete' or intent['pairSha256'] != packet['pairSha256']
+                or encoded(intent['attachment']) != marker_raw or digest(paired_file.body) != intent['pairedSha256']):
+            fail()
+        listener._read_attempt(journal,plan,intent,paired,historical=intent['boot'] != boot_identity())
+
+        def verify():
+            listener._consumer_fence(namespace,{},operation)
+            listener._terminal_files(storage,journal,source.body,paired,result)
+            setup = _read_fixed(pins,listener.SETUP_CONFIG,0o600)
+            if (_canonical(setup) != {'schema':listener.BUILTIN_MARKER,'operationId':operation,
+                     'installationId':packet['installationId'],'origin':packet['origin'],
+                     'configSha256':plan['configSha256'],
+                     'transport':{name:plan['transport'][name] for name in ('mode','pairId')}}
+                    or digest(setup) != packet['markerSha256']
+                    or digest(_read_fixed(pins,listener.floor.RECOVERY_ENV,0o600)) != plan['environmentSha256']
+                    or digest(_read_fixed(pins,listener.floor.RECOVERY_UNIT,0o644)) != plan['unitSha256']):
+                fail()
+            for item in (reviewed,approved,source,paired_file):
+                item.verify()
+            config.verify()
+            pins.verify()
+            public.verify()
+
+        verify()
+        yield plan,intent,verify
+        verify()
 
 
 class EdgeInstall:
@@ -1131,10 +2009,11 @@ class EdgeInstall:
             if evidence is None:
                 evidence = publisher._producer(pins, recorded=self.renewal_runtime)
             installed = evidence['installation']
+            binding = _edge_package_binding(installed)
+            if recovery_binding is not None and binding != recovery_binding:
+                fail()
             version = installed['version']
             root = publisher.ROOT / 'releases' / version
-            names = [*(f'packaging/systemd/{name}' for name in (SOCKET, SERVICE)),
-                     'src/orbis_sentinel/recovery_https_edge.py', 'src/orbis_sentinel/recovery_https_install.py']
             members = installed['files']
             def signed_member(name):
                 match = members.get(name)
@@ -1144,12 +2023,9 @@ class EdgeInstall:
                 if len(body) != match['bytes'] or digest(body) != match['sha256']:
                     fail()
                 return body
-            payload = {name: signed_member(name) for name in names}
+            payload = {name: signed_member(name) for name in EDGE_PACKAGE_MEMBERS}
             units = {name: payload[f'packaging/systemd/{name}'] for name in (SOCKET, SERVICE)}
-            package = {'launcher': str(root / 'bin' / 'orbis-sentinel'), 'units': units,
-                       'binding': {'version': version, 'packageSha256': installed['sha256'],
-                                   'sourceCommit': installed['sourceCommit'],
-                                   'profileSha256': digest(encoded({name: members[name] for name in names}))}}
+            package = {'launcher': str(root / 'bin' / 'orbis-sentinel'), 'units': units, 'binding': binding}
             package['producer'] = evidence
             if any(f'packaging/systemd/{name}' in members for name in relay_units.NAMES):
                 package['relayTemplates'] = {name: signed_member(f'packaging/systemd/{name}') for name in relay_units.NAMES}
@@ -1159,6 +2035,9 @@ class EdgeInstall:
             if any(f'packaging/systemd/{name}' in members for name in relay_units.RENEWAL_UNITS):
                 package['renewalTemplates'] = {
                     name: signed_member(f'packaging/systemd/{name}') for name in relay_units.RENEWAL_UNITS}
+            if any(f'packaging/systemd/{name}' in members for name in relay_units.MAINTENANCE_UNITS):
+                package['maintenanceTemplates'] = {
+                    name: signed_member(f'packaging/systemd/{name}') for name in relay_units.MAINTENANCE_UNITS}
             def check():
                 self.verify_package()
                 pins.verify()
@@ -1218,9 +2097,7 @@ class EdgeInstall:
 
     def prepare_local(self, selection, copy_sha):
         """Stage the fixed localhost edge for independent Root approval."""
-        if not hash_value(copy_sha) or not selection.is_absolute():
-            fail()
-        source = {'selectionDirectory': str(selection), 'hostCopySha256': copy_sha}
+        source = _local_source(selection, copy_sha)
         operation = _local_operation(source)
         with (self._package() as (package, package_check), closing(publisher._Pins()) as pins):
             binding = _local_installation(pins, operation, source)
@@ -1252,6 +2129,49 @@ class EdgeInstall:
                       _subdirectory(operations, operation, create=True) as directory):
                     _new_file(directory.path / 'request.json', encoded(request), 0o600)
         return self.review(operation)
+
+    def activate_local(self, selection, copy_sha):
+        """Configure the fixed first localhost transport under verified installer custody."""
+        source = _local_source(selection, copy_sha)
+        operation = _local_operation(source)
+        retained = None
+        try:
+            with (PrivateDirectory(STATE) as root, _subdirectory(root, 'operations') as operations,
+                  _subdirectory(operations, operation) as directory):
+                fcntl.flock(root.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                active = _prior_link(root)
+                if active is None or active == operation and _read(root, 'writer-fence.json', optional=True) is not None:
+                    retained = _read(directory, 'approval.json', optional=True)
+        except FileNotFoundError:
+            pass
+        if retained is None:
+            prepared = self.prepare_local(selection, copy_sha)
+            if prepared['phase'] != 'https-awaits-approval':
+                return prepared
+
+        with self._scope(operation) as (root, directory, request, _, review, _, verify, _, _):
+            if (request['schema'] != LOCAL_REQUEST or request['mode'] != 'local' or request['previous'] is not None
+                    or request['profile'] != _local_profile() or request['provisioning'] != source
+                    or _prior_link(root) not in (None, operation)):
+                fail()
+            reviewed = _read(directory, 'review.json')
+            if reviewed != encoded(review):
+                fail()
+            review_sha = digest(reviewed)
+            approval = _read(directory, 'approval.json', optional=True)
+            if approval is None:
+                approval = encoded({'schema': APPROVAL, 'operationId': operation, 'installationId': request['installationId'],
+                                    'reviewSha256': review_sha,
+                                    'approvalId': digest(encoded(['orbis.sentinel-default-local-approval.v1', review_sha]))})
+                verify()
+                _exact_component(directory, 'approval.json', approval)
+            else:
+                _approve(_canonical(approval), request, review_sha)
+            verify()
+        result = self.apply(operation, review_sha, digest(approval))
+        if result['phase'] != 'https-transport-verified':
+            fail()
+        return {**result, 'phase': 'https-transport-configured'}
 
     def prepare_tailscale(self, inputs, selection, copy_sha):
         """Prepare a first HTTPS review for an independently enrolled recovery node."""
@@ -1312,18 +2232,762 @@ class EdgeInstall:
 
     def renew_tailscale(self):
         """Advance the dedicated native certificate on its previously approved route."""
+        return self._renew('automatic-renewal', self._stage_renewal, self._renewal_result)
+
+    def renew_local(self):
+        """Renew the approved localhost leaf with its original CA and recovery worker."""
+        return self._renew(LOCAL_RENEWAL, self._stage_local_renewal, self._local_renewal_result)
+
+    def adopt_runtime(self):
+        """Move both recovery services to the new, already admitted package."""
+        from .recovery_listener_install import _observe_root_listener, _observed_root_listener
+        from .credential_floor import _version_order
+
+        if not os.path.lexists(STATE/ATTACHMENT):
+            return {'phase':'runtime-inactive'}
+        with PrivateDirectory(STATE) as root, closing(publisher._Pins()) as pins:
+            marker_raw = _read_fixed(pins,root.path/ATTACHMENT,0o600)
+            marker = _canonical(marker_raw)
+            if not hash_value(marker.get('operationId')):
+                fail()
+            directory = root.path/ATTACHMENTS/marker['operationId']
+            packet = _canonical(_read_fixed(pins,directory/'edge.json',0o600))
+            anchor = _canonical(_read_fixed(pins,directory/'public.json',0o600))
+            ingress = loopback_ingress(packet['origin'])
+            if ingress not in RENEWABLE_INGRESS.values():
+                return {'phase':'runtime-inactive'}
+            renewal = LOCAL_RENEWAL if ingress == LOCAL_INGRESS else 'automatic-renewal'
+            with (self._package() as (package,package_check),
+                  _subdirectory(root,renewal,create=True) as renewal_journal):
+                fcntl.flock(renewal_journal.fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(root.fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for name in ('writer-fence.json','.writer-fence.json.pending','.active.pending','.'+ATTACHMENT+'.pending',
+                             '.'+RUNTIME_ADOPTION+'.pending'):
+                    _absence(root,name)
+                if any(_renewal_pending(root,name) for name in (LOCAL_RENEWAL,'automatic-renewal',PRIVATE_RENEWAL)):
+                    return {'phase':'runtime-renewal-pending'}
+                active = _prior_link(root)
+                if not hash_value(active):
+                    fail()
+
+                def authorize():
+                    package_check()
+                    pins.verify()
+                    root.verify()
+                    renewal_journal.verify()
+                    if _prior_link(root) != active:
+                        fail()
+
+                with (held_renewed_public_edge(anchor,marker['installationId'],self.verify_package,ingress=ingress,
+                                               require_attachment=active != anchor['generation'],runtime_switch=True) as public,
+                      _held_private_listener(public,anchor,marker_raw,packet) as (plan,intent,verify)):
+                    old = EdgeAttachment(packet,public,root,anchor=anchor)
+                    if encoded(old.value()) != marker_raw:
+                        fail()
+                    previous = old.runtime
+                    if previous is not None and previous.binding == package['binding']:
+                        self._prove_attachment(old)
+                        _observe_root_listener(plan,intent,self.system)
+                        return {'phase':'runtime-current'}
+                    if (previous is None and plan['launch'] == package['launcher']
+                            and public.package['binding'] == package['binding']):
+                        return {'phase':'runtime-current'}
+                    if ('maintenanceTemplates' not in package or previous is not None
+                            and _version_order(package['binding']['version']) <= _version_order(previous.binding['version'])):
+                        return {'phase':'runtime-upgrade-required'}
+                    prior = previous.receipt if previous is not None else None
+                    target = _runtime_candidate(pins,marker_raw,plan,public.package['binding'],package['binding'],
+                                                previous=digest(prior) if prior is not None else None)
+                    if target is None or target.launcher != package['launcher']:
+                        return {'phase':'runtime-upgrade-required'}
+                    adopted = EdgeAttachment(packet,public,root,anchor=anchor)
+                    adopted.runtime = target
+
+                    def held():
+                        authorize()
+                        verify()
+
+                    with _begin_runtime_switch(root,previous,target,held) as journal:
+                        result = self._apply_runtime_switch(journal,old,adopted,plan,intent,held)
+                        staged = journal.path/'verified.json'
+                    if result is None:
+                        return {'phase':'runtime-rolled-back'}
+                    worker,edge = result
+                    held()
+
+                def publish_check():
+                    authorize()
+                    with (held_renewed_public_edge(anchor,marker['installationId'],self.verify_package,ingress=ingress,
+                                                   require_attachment=active != anchor['generation'],runtime_switch=True) as current,
+                          _held_private_listener(current,anchor,marker_raw,packet) as (review,intention,check)):
+                        attachment = EdgeAttachment(packet,current,root,anchor=anchor)
+                        attachment.runtime = target
+                        if (_observed_root_listener(review,intention,self.system,target) != worker
+                                or self._prove_attachment(attachment) != edge):
+                            fail()
+                        check()
+
+                _replace_layout_file(staged,root.path/RUNTIME_ADOPTION,0o600,target.receipt,prior,publish_check)
+                with closing(publisher._Pins()) as installed:
+                    selected = _adopted_runtime(root,installed)
+                    if selected is None or selected.receipt != target.receipt:
+                        fail()
+                    installed.verify()
+                return {'phase':'runtime-verified'}
+
+    def _apply_runtime_switch(self,journal,old,adopted,plan,intent,authorize):
+        from .recovery_listener_install import _observe_root_listener
+
+        target = adopted.runtime
+        recorded = _staged_member(journal,'candidate.json',target.receipt)
+        if not recorded:
+            self._prove_attachment(old)
+            _observe_root_listener(plan,intent,self.system)
+        authorize()
+        _exact_component(journal,'candidate.json',target.receipt)
+        if _read(journal,'restored.json',optional=True) is not None:
+            if (not _staged_member(journal,'restored.json',target.receipt)
+                    or not _staged_member(journal,'rollback.json',target.receipt)):
+                fail()
+            self._prove_attachment(old)
+            _observe_root_listener(plan,intent,self.system)
+            return None
+        if not _staged_member(journal,'rollback.json',target.receipt):
+            _set_runtime_overrides(old,target,authorize,restore=False)
+            try:
+                worker,edge = self._reload_recovery_runtime(adopted,plan,intent,authorize)
+                if self._prove_attachment(adopted) != edge:
+                    fail()
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                authorize()
+                if not isinstance(error,(ValueError,ssl.SSLCertVerificationError)):
+                    if not _staged_member(journal,'retry.json',target.receipt):
+                        _exact_component(journal,'retry.json',target.receipt)
+                        raise
+                _exact_component(journal,'rollback.json',target.receipt)
+            else:
+                authorize()
+                _exact_component(journal,'verified.json',target.receipt)
+                return worker,edge
+        authorize()
+        _exact_component(journal,'rollback.json',target.receipt)
+        _set_runtime_overrides(old,target,authorize,restore=True)
+        _,edge = self._reload_recovery_runtime(old,plan,intent,authorize)
+        if self._prove_attachment(old) != edge:
+            fail()
+        authorize()
+        _exact_component(journal,'restored.json',target.receipt)
+        return None
+
+    def _reload_recovery_runtime(self,attachment,plan,intent,authorize):
+        from .recovery_listener_install import _approved_root_listener_profile, _observed_root_listener, floor
+
+        def observe_listener():
+            return _observed_root_listener(plan,intent,self.system,attachment.runtime)
+
+        def observe_edge():
+            return attachment.observe(self.system,ready=attachment._ready_worker(self.system,attachment))
+
+        authorize()
+        attachment.verify_files()
+        self.system.verify_files(attachment.public.package,attachment.public.request)
+        _command(SYSTEMCTL,'daemon-reload')
+        profile = self.system.listener_profile()
+        if profile['ActiveState'] == 'active':
+            _approved_root_listener_profile(plan,intent,profile,attachment.runtime)
+        elif (profile['ActiveState'] not in ('inactive','failed') or profile['LoadState'] != 'loaded'
+              or profile['MainPID'] != '0' or profile['FragmentPath'] != str(floor.RECOVERY_UNIT)
+              or profile['NeedDaemonReload'] != 'no'
+              or profile['DropInPaths'] != (str(attachment.runtime.listener_path) if attachment.runtime else '')):
+            fail()
+        try:
+            worker = observe_listener()
+        except (OSError,ValueError):
+            authorize()
+            _command(SYSTEMCTL,'restart',floor.RECOVERY_UNIT.name)
+            deadline = time.monotonic()+4
+            while True:
+                try:
+                    worker = observe_listener()
+                    break
+                except (OSError,ValueError):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('The approved recovery listener did not start.') from None
+                    time.sleep(.05)
+
+        self.system.loaded(attachment.public.package,attachment.public.request,socket_active=True,attachment=attachment)
+        try:
+            edge = observe_edge()
+        except (OSError,ValueError):
+            authorize()
+            attachment.verify_files()
+            _command(SYSTEMCTL,'restart',SERVICE)
+            edge = observe_edge()
+        authorize()
+        if observe_listener() != worker:
+            fail()
+        return worker,edge
+
+    def migrate_layout(self):
+        """Move an enrolled edge to the bundled layout under its approved runtime."""
+        from .recovery_listener_install import _observe_root_listener
+
+        path = STATE/ATTACHMENT
+        if not os.path.lexists(path) and not os.path.lexists(path.with_name('.'+path.name+'.pending')):
+            return {'phase':'layout-inactive'}
+        with PrivateDirectory(STATE) as root, closing(publisher._Pins()) as pins:
+            marker_raw = _read_fixed(pins,path,0o600)
+            marker = _canonical(marker_raw)
+            if marker.get('schema') == BUNDLED_ATTACH_SCHEMA:
+                return {'phase':'layout-current'}
+            if marker.get('schema') not in (ATTACH_SCHEMA,SELECTED_ATTACH_SCHEMA) or not hash_value(marker.get('operationId')):
+                fail()
+            directory = root.path/ATTACHMENTS/marker['operationId']
+            packet = _canonical(_read_fixed(pins,directory/'edge.json',0o600))
+            anchor = _canonical(_read_fixed(pins,directory/'public.json',0o600))
+            ingress = loopback_ingress(packet['origin'])
+            if ingress not in RENEWABLE_INGRESS.values():
+                return {'phase':'layout-inactive'}
+            renewal = LOCAL_RENEWAL if ingress == LOCAL_INGRESS else 'automatic-renewal'
+            with (self._package() as (package,package_check),
+                  _subdirectory(root,renewal,create=True) as renewal_journal):
+                # This is the same lock order as the automatic public writer.
+                fcntl.flock(renewal_journal.fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(root.fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for name in ('writer-fence.json','.writer-fence.json.pending','.active.pending','.'+ATTACHMENT+'.pending'):
+                    _absence(root,name)
+                if (_runtime_switch_pending(root)
+                        or any(_renewal_pending(root,name) for name in (LOCAL_RENEWAL,'automatic-renewal',PRIVATE_RENEWAL))):
+                    return {'phase':'layout-renewal-pending'}
+                active = _prior_link(root)
+                if not hash_value(active):
+                    fail()
+                _,review,_,_ = _previous(root,marker['installationId'],active,None)
+                retained_binding = review['package']
+                needs_new_runtime = retained_binding != package['binding']
+                if ('maintenanceTemplates' not in package
+                        or needs_new_runtime and _retained_runtime(pins,retained_binding) is None):
+                    return {'phase':'layout-runtime-upgrade-required'}
+                with (_subdirectory(root,LAYOUT_MIGRATION,create=True) as journal,
+                      held_renewed_public_edge(anchor,marker['installationId'],self.verify_package,ingress=ingress,
+                                               require_attachment=active != anchor['generation']) as public,
+                      _held_private_listener(public,anchor,marker_raw,packet) as (plan,intent,verify),
+                      _subdirectory(root,'generations') as generations,
+                      _subdirectory(generations,active) as generation):
+                    if public.package['binding'] != retained_binding:
+                        fail()
+                    receiver = _observe_root_listener(plan,intent,self.system)
+
+                    def authorize():
+                        package_check()
+                        pins.verify()
+                        renewal_journal.verify()
+                        journal.verify()
+                        generation.verify()
+                        verify()
+                        if _observe_root_listener(plan,intent,self.system) != receiver:
+                            fail()
+
+                    receipt = _layout_receipt(root,marker_raw,packet,public.reference)
+                    attachment = EdgeAttachment(packet,public,root,anchor=anchor)
+                    if encoded(attachment.value()) != marker_raw:
+                        fail()
+                    selected = attachment.runtime
+                    needs_adoption = ((needs_new_runtime or plan['launch'] != package['launcher'])
+                                      if selected is None else selected.binding != package['binding'])
+                    if needs_adoption:
+                        self._prove_attachment(attachment)
+                        authorize()
+                        _retain_runtime(root,public.package)
+                        authorize()
+                        return {'phase':'layout-runtime-upgrade-required'}
+                    if attachment.migration is not None:
+                        observed = self._prove_attachment(attachment)
+                        authorized = _read(journal,'candidate.json',optional=True)
+                        if authorized is None:
+                            _absence(journal,'.candidate.json.pending')
+                            return {'phase':'layout-current'}
+                        self._check_layout_candidate(authorized,receipt)
+                        if attachment.migration != receipt:
+                            fail()
+                        staged = None
+                        status = 'layout-verified'
+                    else:
+                        status,authorized,staged,attachment,observed = self._apply_layout_migration(
+                            attachment,generation,journal,receipt,marker_raw,authorize)
+                    authorize()
+                    if _read_fixed(pins,attachment.dropin,0o644) != attachment.bytes():
+                        fail()
+                    # The held public view describes the old receipt's presence
+                    # or absence. Close those pins before publishing the new one.
+                    def publish_check():
+                        package_check()
+                        pins.verify()
+                        renewal_journal.verify()
+                        if _prior_link(root) != active or _observe_root_listener(plan,intent,self.system) != receiver:
+                            fail()
+                        fields = ('LoadState','ActiveState','MainPID','InvocationID','DropInPaths','NeedDaemonReload')
+                        expected = {'LoadState':'loaded','ActiveState':'active','MainPID':str(observed['pid']),
+                                    'InvocationID':observed['invocationId'],
+                                    'DropInPaths':' '.join(map(str,attachment.dropin_paths)),
+                                    'NeedDaemonReload':'no'}
+                        if self.system.show(SERVICE,fields) != expected:
+                            fail()
+                        attachment.loaded_credentials(observed['pid'],attachment)
+
+                with _subdirectory(root,LAYOUT_MIGRATION) as journal:
+                    if staged is not None:
+                        _replace_layout_file(staged,root.path/BACKEND_LAYOUT,0o600,encoded(receipt),None,publish_check)
+                        with closing(publisher._Pins()) as installed:
+                            if _migrated_layout(root,installed,marker_raw,packet) != receipt:
+                                fail()
+                            installed.verify()
+                    publish_check()
+                    if _read(journal,'candidate.json') != authorized:
+                        fail()
+                    os.unlink('candidate.json',dir_fd=journal.fd)
+                    os.fsync(journal.fd)
+                return {'phase':status}
+
+    @staticmethod
+    def _check_layout_candidate(body,receipt):
+        value = _canonical(body)
+        worker = value.get('edgeBefore')
+        day = value.get('day')
+        if (value != {'schema':LAYOUT_CANDIDATE,'receiptSha256':digest(encoded(receipt)),'edgeBefore':worker,'day':day}
+                or type(day) is not int or not 0 < day <= int(time.time() // SECONDS_PER_DAY)
+                or type(worker) is not list or len(worker) != 3 or type(worker[0]) is not int or worker[0] <= 1
+                or type(worker[1]) is not str or not re.fullmatch(r'[a-f0-9]{32}',worker[1])
+                or type(worker[2]) is not int or worker[2] <= 0):
+            fail()
+        return worker
+
+    def _apply_layout_migration(self,old,generation,journal,receipt,marker_raw,authorize):
+        saved = _read(journal,'candidate.json',optional=True)
+        staged = _read(journal,'.candidate.json.pending',optional=True)
+        if saved is not None and staged is not None:
+            fail()
+        candidate = saved if saved is not None else staged
+        if candidate is None:
+            before = self._prove_attachment(old)
+            candidate = encoded({'schema':LAYOUT_CANDIDATE,'receiptSha256':digest(encoded(receipt)),
+                                 'edgeBefore':[before['pid'],before['invocationId'],before['startTicks']],
+                                 'day':int(time.time() // SECONDS_PER_DAY)})
+        prior = self._check_layout_candidate(candidate,receipt)
+        authorize()
+        _exact_component(journal,'candidate.json',candidate)
+        target = EdgeAttachment(old.packet,old.public,old.root,anchor=old.anchor,effective=old.packet)
+        target.layout = BUNDLED_ATTACH_SCHEMA
+        target.selected_generation = generation.path
+        with (_subdirectory(journal,'operations',create=True) as operations,
+              _subdirectory(operations,digest(candidate),create=True) as operation):
+            _prepare_selected_backend(generation,BUNDLED_ATTACH_SCHEMA,target.credential(),authorize)
+            rollback = _read(operation,'rollback.json',optional=True)
+            if rollback is None:
+                rollback = _read(operation,'.rollback.json.pending',optional=True)
+            ready = operation.path/'verified.json'
+            if rollback is None:
+                # A foreign unit or drop-in must fail before a systemd action.
+                self.system.verify_files(old.public.package,old.public.request)
+                if old._reload_state(self.system)['DropInPaths'] != ' '.join(map(str,old.dropin_paths)):
+                    fail()
+                _migration_dropin(target,old.bytes(),authorize)
+                try:
+                    self._reload_layout(target,authorize)
+                    target.activate(self.system,prior,authorize)
+                    verified = self._prove_attachment(target)
+                except (OSError,ValueError,subprocess.SubprocessError) as error:
+                    # The first missing systemd reply may have succeeded.
+                    # Retry the precise target before choosing rollback.
+                    authorize()
+                    if not isinstance(error,(ValueError,ssl.SSLCertVerificationError)):
+                        retry = _read(operation,'retry.json',optional=True)
+                        if retry is None:
+                            _exact_component(operation,'retry.json',candidate)
+                            raise
+                        if retry != candidate:
+                            fail()
+                    _exact_component(operation,'rollback.json',candidate)
+                    rollback = candidate
+                else:
+                    authorize()
+                    _exact_component(operation,'verified.json',encoded(receipt))
+                    return 'layout-verified',candidate,ready,target,verified
+            if rollback != candidate:
+                fail()
+            with closing(publisher._Pins()) as evidence:
+                for path in (ready,ready.with_name('.verified.json.pending')):
+                    if _read_fixed(evidence,path,0o600,optional=True) not in (None,encoded(receipt)):
+                        fail()
+                evidence.verify()
+            authorize()
+            _exact_component(operation,'rollback.json',candidate)
+            _migration_dropin(old,target.bytes(),authorize)
+            self._reload_layout(old,authorize)
+            state = self.system.loaded(old.public.package,old.public.request,socket_active=True,attachment=old)
+            if state['ActiveState'] != 'active':
+                old.activate(self.system,prior,authorize)
+            else:
+                old._ready_worker(self.system,old)
+            restored = self._prove_attachment(old)
+            authorize()
+            _exact_component(journal,'restored.json',_restored_layout_receipt(marker_raw))
+            return 'layout-rolled-back',candidate,None,old,restored
+
+    def _reload_layout(self,attachment,authorize):
+        authorize()
+        attachment.verify_files()
+        self.system.verify_files(attachment.public.package,attachment.public.request)
+        if attachment._reload_state(self.system)['DropInPaths'] != ' '.join(map(str,attachment.dropin_paths)):
+            fail()
+        _command(SYSTEMCTL,'daemon-reload')
+
+    def schedule_maintenance(self):
+        """Enable maintenance only after the retained edge proves the published recovery owner."""
+        from .recovery_tailscale_boot import RelayBoot
+
+        marker_path = STATE/ATTACHMENT
+        if not os.path.lexists(marker_path):
+            return {'phase':'maintenance-inactive'}
+        with PrivateDirectory(STATE) as root, closing(publisher._Pins()) as pins, ExitStack() as resources:
+            if _renewal_pending(root,LAYOUT_MIGRATION) or _runtime_switch_pending(root):
+                return {'phase':'maintenance-renewal-pending'}
+            scope = _maintenance_route(root,pins)
+            if scope is None:
+                return {'phase':'maintenance-inactive'}
+            marker,route,local_pending,tailnet_pending,_ = scope
+            if local_pending or tailnet_pending or _renewal_pending(root,PRIVATE_RENEWAL):
+                return {'phase':'maintenance-renewal-pending'}
+            directory = root.path/ATTACHMENTS/marker['operationId']
+            reference = _canonical(_read_fixed(pins,directory/'public.json',0o600))
+            packet = _canonical(_read_fixed(pins,directory/'edge.json',0o600))
+            changed = _prior_link(root) != reference['generation']
+            with held_renewed_public_edge(reference,marker['installationId'],self.verify_package,
+                                          ingress=RENEWABLE_INGRESS[route],require_attachment=changed) as public:
+                package,check_package = public.package,public.verify
+                selected = public.runtime
+                if selected is not None:
+                    package,check_package = resources.enter_context(self._package(recovery_binding=selected.binding))
+                    if package['binding'] != selected.binding or package['launcher'] != selected.launcher:
+                        fail()
+                if 'maintenanceTemplates' not in package:
+                    return {'phase':'maintenance-incompatible'}
+                attachment = EdgeAttachment(packet,public,root,anchor=reference)
+                if attachment.value() != marker:
+                    fail()
+                observed = self._prove_attachment(attachment)
+
+                def verify():
+                    check_package()
+                    pins.verify()
+                    if attachment.observe(self.system) != observed:
+                        fail()
+                    attachment.verify_files()
+
+                scheduler = RelayBoot(directory=UNIT_ROOT,state=STATE)
+                if selected is None:
+                    scheduler.schedule_maintenance(package,verify)
+                else:
+                    predecessor = self._timer_predecessor(root,pins,resources,package,public,scheduler,maintenance=True)
+                    scheduler.schedule_maintenance(package,verify,predecessor=predecessor)
+                    if route == TAILSCALE_REQUEST and public.request.get('nativeCertificate') and public.request.get('boot'):
+                        predecessor = self._timer_predecessor(root,pins,resources,package,public,scheduler,maintenance=False)
+                        scheduler.schedule_renewal(package,verify,predecessor=predecessor)
+                return {'phase':'maintenance-scheduled'}
+
+    def _timer_predecessor(self,root,pins,resources,package,public,scheduler,*,maintenance):
+        """Find the approved earlier package that supplied the installed timer service."""
+        kind = 'maintenanceTemplates' if maintenance else 'renewalTemplates'
+        name = relay_units.MAINTENANCE_SERVICE if maintenance else relay_units.RENEWAL_SERVICE
+        template = package.get(kind,{}).get(name)
+        if template is None:
+            return public.package
+        with closing(publisher._Pins()) as observed:
+            current = _read_fixed(observed,UNIT_ROOT/name,0o644,optional=True)
+            observed.verify()
+        record = _canonical(public.runtime.receipt)
+        while current is not None and 'previousRuntimeSha256' in record:
+            record = _read_runtime_predecessor(root,pins,record)
+            binding = record['successor']
+            launcher = str(publisher.ROOT/'releases'/binding['version']/'bin/orbis-sentinel')
+            body,_ = scheduler._timer_service({'launcher':launcher},template,maintenance)
+            if current == body:
+                previous,verify = resources.enter_context(self._package(recovery_binding=binding))
+                verify()
+                return previous
+        return public.package
+
+    def maintain_certificates(self):
+        """Resume the current local/public or private renewal before starting the next one."""
+        if not os.path.lexists(STATE/ATTACHMENT):
+            return {'phase':'maintenance-inactive'}
+        with PrivateDirectory(STATE) as root, closing(publisher._Pins()) as pins:
+            if _renewal_pending(root,LAYOUT_MIGRATION) or _runtime_switch_pending(root):
+                return {'phase':'maintenance-renewal-pending'}
+            scope = _maintenance_route(root,pins)
+            pins.verify()
+        if scope is None:
+            return {'phase':'maintenance-inactive'}
+        _,route,local_pending,tailnet_pending,layout = scope
+        # The existing dedicated provider timer owns Tailscale public issuance.
+        if tailnet_pending:
+            return {'phase':'maintenance-renewal-pending'}
+        result = {'phase':'maintenance-complete','private':None,'localHttps':None}
+        if local_pending:
+            result['localHttps'] = self.renew_local()
+            if result['localHttps']['phase'].startswith('https-rotation-rolled-back'):
+                return {**result,'phase':'maintenance-rolled-back'}
+        if layout == BUNDLED_ATTACH_SCHEMA:
+            result['private'] = self.renew_private()
+            if result['private']['phase'] == 'private-renewal-rolled-back':
+                return {**result,'phase':'maintenance-rolled-back'}
+        if route == LOCAL_REQUEST and not local_pending:
+            result['localHttps'] = self.renew_local()
+            if result['localHttps']['phase'].startswith('https-rotation-rolled-back'):
+                return {**result,'phase':'maintenance-rolled-back'}
+        return result
+
+    def renew_private(self):
+        """Rotate the bundled internal TLS pair while preserving the published worker."""
+        marker = STATE/ATTACHMENT
+        if not os.path.lexists(marker) and not os.path.lexists(marker.with_name('.'+marker.name+'.pending')):
+            return {'phase':'private-renewal-inactive'}
+        with PrivateDirectory(STATE) as root, closing(publisher._Pins()) as pins:
+            fcntl.flock(root.fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _renewal_pending(root,LAYOUT_MIGRATION) or _runtime_switch_pending(root):
+                fail()
+            for name in ('writer-fence.json','.writer-fence.json.pending','.active.pending','.'+ATTACHMENT+'.pending'):
+                _absence(root,name)
+            marker_raw = _read_fixed(pins,marker,0o600)
+            owner = _canonical(marker_raw)
+            if _renewal_layout(root,pins,marker_raw) != BUNDLED_ATTACH_SCHEMA:
+                return {'phase':'private-renewal-inactive'}
+            if not hash_value(owner.get('operationId')):
+                fail()
+            directory = root.path/ATTACHMENTS/owner['operationId']
+            original = _canonical(_read_fixed(pins,directory/'edge.json',0o600))
+            reference = _canonical(_read_fixed(pins,directory/'public.json',0o600))
+            ingress = loopback_ingress(original['origin'])
+            if ingress not in RENEWABLE_INGRESS.values():
+                fail()
+            with (held_renewed_public_edge(reference,owner['installationId'],self.verify_package,ingress=ingress,
+                                          require_attachment=_prior_link(root) != reference['generation'],
+                                          private_transition=True) as public,
+                  _held_private_listener(public,reference,marker_raw,original) as (plan,intent,verify),
+                  _subdirectory(root,PRIVATE_RENEWAL,create=True) as private):
+                def guard():
+                    self.verify_package()
+                    pins.verify()
+                    private.verify()
+                    verify()
+                return self._renew_private(root,private,public,reference,marker_raw,original,plan,intent,guard)
+
+    def _renew_private(self, root, private, public, reference, marker_raw, original, plan, intent, guard):
+        from . import recovery_backend_tls as backend
+        from .recovery_listener_install import _observe_root_listener
+
+        operation = public.request['operationId']
+        common = {'schema':PRIVATE_TRANSACTION,'attachmentSha256':digest(marker_raw),'publicGeneration':operation}
+        active_body = _read(private,'candidate.json',optional=True)
+        pending = _read(private,'.candidate.json.pending',optional=True)
+        if active_body is not None and pending is not None:
+            fail()
+        candidate = active_body if active_body is not None else pending
+        with closing(publisher._Pins()) as pins:
+            migration = _migrated_layout(root,pins,marker_raw,original)
+            active, current = _private_commit(root,pins,marker_raw,original,allow_pending=True,migration=migration)
+            if candidate is None:
+                expiry = current['notAfterSec']
+                if expiry - time.time() > RENEWAL_WINDOW_SECONDS:
+                    return {'phase':'private-renewal-not-due','leafExpiresAtSec':expiry}
+                candidate = encoded({**common,'previous':active,'day':int(time.time() // SECONDS_PER_DAY)})
+            reviewed = _canonical(candidate)
+            previous_id,day = reviewed.get('previous'),reviewed.get('day')
+            if (reviewed != {**common,'previous':previous_id,'day':day}
+                    or type(day) is not int or not 0 < day <= int(time.time() // SECONDS_PER_DAY)):
+                fail()
+            previous = _retained_private_packet(pins,private.path,previous_id,marker_raw,original)
+            pins.verify()
+        prior = None if previous == original else backend.GenerationReceipt(previous['generationId'],previous['materialSha256'])
+        current_receipt = prior if prior is not None else backend.GenerationReceipt(original['pairId'],original['pairSha256'])
+        guard()
+        _exact_component(private,'candidate.json',candidate)
+        stamp = digest(candidate)
+        with (_subdirectory(private,'operations',create=True) as operations,
+              _subdirectory(operations,stamp,create=True) as journal,
+              _subdirectory(root,'generations') as generations,
+              _subdirectory(generations,operation) as generation):
+            saved = _read(journal,'pair.json',optional=True)
+            if saved is None:
+                staged = _read(journal,'.pair.json.pending',optional=True)
+                saved = staged
+            receipt = backend.prepare_successor(plan,intent,prior,day,guard,
+                expected_sha=None if saved is None else _canonical(saved).get('materialSha256'))
+            _exact_component(journal,'pair.json',encoded({'generationId':receipt.generation,
+                                                        'materialSha256':receipt.material_sha256}))
+            with backend.held_successor_pair(plan,intent,receipt) as successor:
+                packet = successor.envelope(original['profileSha256'],original['publicLeafSha256'])
+                committed = encoded({'schema':PRIVATE_BACKEND,'attachmentSha256':digest(marker_raw),
+                                     'packet':packet,'previous':previous_id,'transactionSha256':stamp})
+                if active not in (previous_id,digest(committed)):
+                    fail()
+                old = EdgeAttachment(original,public,root,anchor=reference,effective=previous)
+                new = EdgeAttachment(original,public,root,anchor=reference,effective=packet)
+                if encoded(old.value()) != marker_raw:
+                    fail()
+                receiver = _observe_root_listener(plan,intent,self.system)
+
+                def owned():
+                    guard()
+                    successor.verify()
+                    if _observe_root_listener(plan,intent,self.system) != receiver:
+                        fail()
+
+                result = self._switch_private(private,journal,generation,plan,intent,(current_receipt,receipt),
+                                              old,new,previous_id,committed,owned)
+        guard()
+        if _read(private,'candidate.json') != candidate:
+            fail()
+        os.unlink('candidate.json',dir_fd=private.fd)
+        os.fsync(private.fd)
+        return result
+
+    def _switch_private(self, private, journal, generation, plan, intent, peers, old, new, previous_id, record, guard):
+        from .recovery_backend_tls import publish_listener_selection
+        from .recovery_https_edge import PendingBackendTLS
+
+        current,successor = peers
+        previous,overlap,committed = (current,None),(current,successor),(successor,None)
+        before,after = digest(old.credential()),digest(new.credential())
+        selector = {'name':BACKEND_SELECTOR,'directory':BACKEND_BUNDLES}
+        selected = _prior_link(generation,**selector)
+        if selected not in (before,after):
+            fail()
+        if _stage_backend_bundle(generation,new.credential(),guard) != after:
+            fail()
+        verified = _read(journal,'verified.json',optional=True)
+        rollback = _read(journal,'rollback.json',optional=True)
+        snapshot = _read(journal,'edge-before.json',optional=True)
+        if snapshot is None:
+            if selected != before:
+                fail()
+            observed = self._prove_attachment(old)
+            snapshot = encoded({name:observed[name] for name in ('pid','invocationId','startTicks')})
+            _exact_component(journal,'edge-before.json',snapshot)
+        worker = _canonical(snapshot)
+        if (set(worker) != {'pid','invocationId','startTicks'} or type(worker['pid']) is not int or worker['pid'] <= 1
+                or type(worker['startTicks']) is not int or worker['startTicks'] <= 0
+                or type(worker['invocationId']) is not str or not re.fullmatch(r'[a-f0-9]{32}',worker['invocationId'])):
+            fail()
+        prior = [worker['pid'],worker['invocationId'],worker['startTicks']]
+        if verified is None and rollback is None:
+            publish_listener_selection(plan,intent,previous,overlap,guard)
+            attempted = _read(journal,'switch.json',optional=True)
+            if attempted is not None and attempted != record:
+                fail()
+            _exact_component(journal,'switch.json',record)
+            try:
+                if selected == before:
+                    # Verify the successor through the existing private socket
+                    # before PID 1 is allowed to read the new edge bundle.
+                    with closing(publisher._Pins()) as pins:
+                        directory = _bundle_path(generation.path,after)
+                        files = [directory/name for name in BACKEND_FILES]
+                        values = [_read_fixed(pins,path,0o600,maximum=MAX_KEY) for path in files]
+                        credentials = [(pins.files[path][0],value) for path,value in zip(files,values)]
+                        chain = _read_fixed(pins,generation.path/'chain.pem',0o600,maximum=MAX_CHAIN)
+                        profile_body = encoded(new.public.request['profile'])
+                        peer = PendingBackendTLS(_canonical(values[0]),credentials,new.public.request['profile'],
+                                                 profile_body,chain,pins.verify)
+                        with socket.create_connection((LOCAL_BIND,plan['listenPort']),timeout=4) as raw, peer.authenticate(raw):
+                            peer.verify()
+                    guard()
+                    _select(generation,after,before,**selector)
+                elif os.path.lexists(generation.path/('.'+BACKEND_SELECTOR+'.pending')):
+                    fail()
+                new.activate(self.system,prior,guard)
+                self._prove_attachment(new)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if attempted is None and not isinstance(error,(ValueError,ssl.SSLCertVerificationError)):
+                    raise
+                guard()
+                _exact_component(journal,'rollback.json',record)
+                rollback = record
+            else:
+                guard()
+                _exact_component(journal,'verified.json',record)
+                verified = record
+        if rollback is not None:
+            if rollback != record or verified is not None or _prior_link(private) != previous_id:
+                fail()
+            selected = _prior_link(generation,**selector)
+            if selected == after:
+                guard()
+                _select(generation,before,after,**selector)
+            elif selected != before:
+                fail()
+            else:
+                guard()
+                _discard_pending_selection(generation,after,before,**selector)
+            try:
+                self._prove_attachment(old)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                guard()
+                self.system.loaded(old.public.package,old.public.request,socket_active=True,attachment=old)
+                _command(SYSTEMCTL,'restart',SERVICE)
+                old._ready_worker(self.system,old)
+                self._prove_attachment(old)
+            publish_listener_selection(plan,intent,overlap,previous,guard)
+            _exact_component(journal,'rolled-back.json',record)
+            with closing(publisher._Pins()) as pins:
+                marker = encoded(old.value())
+                if not _restored_private_edge(old.root,pins,marker,migration=old.migration):
+                    _exact_component(private,'rollback-verified.json',encoded({
+                        'attachmentSha256':digest(marker),'transactionSha256':journal.path.name}))
+                pins.verify()
+            return {'phase':'private-renewal-rolled-back'}
+        if verified != record or _prior_link(generation,**selector) != after:
+            fail()
+        self._prove_attachment(new)
+        publish_listener_selection(plan,intent,overlap,committed,guard)
+        identifier = digest(record)
+        with (_subdirectory(private,'generations',create=True) as generations,
+              _subdirectory(generations,identifier,create=True) as receipt):
+            _exact_component(receipt,'commit.json',record)
+        active = _prior_link(private)
+        if active == previous_id:
+            guard()
+            _select(private,identifier,previous_id)
+        elif active != identifier or os.path.lexists(private.path/'.active.pending'):
+            fail()
+        _exact_component(private,'selected-required.json',encoded({'attachmentSha256':digest(encoded(old.value()))}))
+        guard()
+        return {'phase':'private-renewal-verified','generationId':successor.generation}
+
+    def _renew(self, journal_name, stage, apply):
         marker = STATE / ATTACHMENT
         if not os.path.lexists(marker) and not os.path.lexists(marker.with_name('.'+marker.name+'.pending')):
             return {'phase': 'https-renewal-inactive'}
-        with (self._package() as (package, package_check), PrivateDirectory(STATE) as root,
-              _subdirectory(root, 'automatic-renewal', create=True) as journal):
+        with (PrivateDirectory(STATE) as root, _subdirectory(root,journal_name,create=True) as journal,
+              closing(publisher._Pins()) as pins, ExitStack() as resources):
             fcntl.flock(journal.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _renewal_pending(root,LAYOUT_MIGRATION) or _runtime_switch_pending(root):
+                fail()
+            adopted = _adopted_runtime(root,pins)
+            package, verify_package = resources.enter_context(
+                self._package(recovery_binding=adopted.public_package) if adopted is not None else self._package())
+
+            def package_check():
+                verify_package()
+                pins.verify()
+
+            package_check()
             current = _read(journal, 'candidate.json', optional=True)
             staged = _read(journal, '.candidate.json.pending', optional=True)
             if current is not None and staged is not None:
                 fail()
             if current is None and staged is None:
-                candidate = self._stage_renewal(root, package, package_check)
+                candidate = stage(root, package, package_check)
                 if 'phase' in candidate:
                     return candidate
                 current = encoded(candidate)
@@ -1332,13 +2996,68 @@ class EdgeInstall:
             journal.verify()
             _exact_component(journal, 'candidate.json', current)
             candidate = _canonical(current)
-            result = self._renewal_result(root, package, package_check, candidate)
+            result = apply(root, package, package_check, candidate)
             journal.verify()
             if _read(journal, 'candidate.json') != current:
                 fail()
             os.unlink('candidate.json', dir_fd=journal.fd)
             os.fsync(journal.fd)
             return result
+
+    def _stage_local_renewal(self, root, package, package_check):
+        with (closing(publisher._Pins()) as pins, _subdirectory(root, 'operations') as operations):
+            fcntl.flock(root.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                for name in ('writer-fence.json', '.writer-fence.json.pending', '.active.pending', '.' + ATTACHMENT + '.pending'):
+                    _absence(root, name)
+                active = _prior_link(root)
+                if active is None:
+                    fail()
+                with _subdirectory(operations, active) as current:
+                    request = _check_request(_canonical(_read(current, 'request.json')), active)
+                attachment = _read_fixed(pins, root.path / ATTACHMENT, 0o600)
+                if request['schema'] != LOCAL_REQUEST or _renewal_layout(root,pins,attachment) not in RENEWABLE_ATTACHMENTS:
+                    return {'phase': 'https-renewal-inactive'}
+                _, review, facts, receipt = _previous(root, request['installationId'], active, None)
+                if review['package'] != package['binding']:
+                    fail()
+                now = time.time()
+                expires = facts['leafExpiresAtSec']
+                if expires - now > RENEWAL_WINDOW_SECONDS:
+                    return {'phase': 'https-renewal-not-due', 'leafExpiresAtSec': expires}
+                previous = {'generation': active, 'receiptSha256': digest(encoded(receipt))}
+                day = int(now // SECONDS_PER_DAY)
+                operation = _local_operation(request['provisioning'], previous, day)
+                successor = _check_request({**request, 'operationId': operation, 'previous': previous, 'renewalDay': day}, operation)
+                if _attachment_source(root, successor, package, pins) is None:
+                    fail()
+                package_check()
+                root.verify()
+                pins.verify()
+                with _subdirectory(operations, operation, create=True) as directory:
+                    _exact_component(directory, 'request.json', encoded(successor))
+                return successor
+            finally:
+                fcntl.flock(root.fd, fcntl.LOCK_UN)
+
+    def _local_renewal_result(self, root, package, package_check, candidate):
+        operation = candidate.get('operationId')
+        if not hash_value(operation):
+            fail()
+        request = _check_request(candidate, operation)
+        if request['schema'] != LOCAL_REQUEST or 'renewalDay' not in request:
+            fail()
+        with (_subdirectory(root, 'operations') as operations, _subdirectory(operations, operation) as directory,
+              closing(publisher._Pins()) as pins):
+            body = _read_fixed(pins, directory.path / 'request.json', 0o600)
+            if body != encoded(request):
+                fail()
+            source = _attachment_source(root, request, package, pins)
+            if source is None:
+                fail()
+            pins.verify()
+            return self._apply_renewal_review(directory, request, package, source[0], digest(body),
+                                              digest(encoded(candidate)), package_check)
 
     def _stage_renewal(self, root, package, package_check):
         from .recovery_tailscale import request_recovery_certificate, split_certificate_pair
@@ -1353,9 +3072,9 @@ class EdgeInstall:
                     fail()
                 with _subdirectory(operations, active) as current:
                     request = _check_request(_canonical(_read(current, 'request.json')), active)
-                attachment = _canonical(_read_fixed(pins, root.path / ATTACHMENT, 0o600))
+                attachment = _read_fixed(pins, root.path / ATTACHMENT, 0o600)
                 if (request['schema'] != TAILSCALE_REQUEST or not request.get('nativeCertificate')
-                        or not request.get('boot') or attachment.get('schema') != SELECTED_ATTACH_SCHEMA):
+                        or not request.get('boot') or _renewal_layout(root,pins,attachment) not in RENEWABLE_ATTACHMENTS):
                     return {'phase': 'https-renewal-inactive'}
                 _, review, facts, receipt = _previous(root, request['installationId'], active, None)
                 if review['package'] != package['binding']:
@@ -1412,30 +3131,41 @@ class EdgeInstall:
                 if source is None:
                     fail()
                 pins.verify()
-            if _read(directory, 'review.json', optional=True) is None:
-                self.review(operation)
-            reviewed = _read(directory, 'review.json')
-            review = _canonical(reviewed)
-            if (review.get('requestSha256') != digest(raw) or review.get('attachedRenewal') != source[0]
-                    or review.get('package') != package['binding']):
-                fail()
-            approval = encoded({'schema': APPROVAL, 'operationId': operation, 'installationId': request['installationId'],
-                                'reviewSha256': digest(reviewed), 'approvalId': digest(encoded(candidate))})
-            package_check()
-            directory.verify()
-            _exact_component(directory, 'approval.json', approval)
-            return self.apply(operation, digest(reviewed), digest(approval))
+            return self._apply_renewal_review(directory, request, package, source[0], digest(raw),
+                                              digest(encoded(candidate)), package_check)
+
+    def _apply_renewal_review(self, directory, request, package, attachment, request_sha, approval_id, package_check):
+        operation = request['operationId']
+        if _read(directory, 'review.json', optional=True) is None:
+            self.review(operation)
+        reviewed = _read(directory, 'review.json')
+        review = _canonical(reviewed)
+        if (review.get('requestSha256') != request_sha or review.get('attachedRenewal') != attachment
+                or review.get('package') != package['binding']):
+            fail()
+        approval = encoded({'schema': APPROVAL, 'operationId': operation, 'installationId': request['installationId'],
+                            'reviewSha256': digest(reviewed), 'approvalId': approval_id})
+        package_check()
+        directory.verify()
+        _exact_component(directory, 'approval.json', approval)
+        return self.apply(operation, digest(reviewed), digest(approval))
 
     @contextmanager
     def _scope(self, operation, *, check_local_custody=True, prepare_certificate=False, verify_preparation=None):
         if not hash_value(operation):
             fail()
-        with (self._package() as (package, package_check), PrivateDirectory(STATE) as root,
-              _subdirectory(root, 'operations') as operations, _subdirectory(operations, operation) as directory,
-              closing(publisher._Pins()) as pins):
+        with (PrivateDirectory(STATE) as root, _subdirectory(root,'operations') as operations,
+              _subdirectory(operations,operation) as directory, closing(publisher._Pins()) as pins,
+              ExitStack() as resources):
             fcntl.flock(root.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _renewal_pending(root,LAYOUT_MIGRATION) or _runtime_switch_pending(root):
+                fail()
             body = _read_fixed(pins, directory.path / 'request.json', 0o600)
             request = _check_request(_canonical(body), operation)
+            retained = request['schema'] in RENEWABLE_INGRESS and (request['previous'] is not None or not check_local_custody)
+            adopted = _adopted_runtime(root,pins) if retained else None
+            package,package_check = resources.enter_context(
+                self._package(recovery_binding=adopted.public_package) if adopted is not None else self._package())
             installation = _InstallationDirectory(Path(request['root']))
             try:
                 bound = {key: request[key] for key in ('root', 'context', 'daemon')}
@@ -1482,9 +3212,14 @@ class EdgeInstall:
                         imported = self._native_imports(root, directory, request, package, pins,
                                                         verify, prepare=prepare_certificate)
                 elif request['schema'] == LOCAL_REQUEST and check_local_custody:
-                    selected = _local_installation(pins, operation, request['provisioning'])
-                    if any(request[key] != item for key, item in selected.items()):
-                        fail()
+                    if 'renewalDay' in request:
+                        if (attached is None or
+                                _read_fixed(pins, root.path / LOCAL_RENEWAL / 'candidate.json', 0o600) != body):
+                            fail()
+                    else:
+                        selected = _local_installation(pins, operation, request['provisioning'])
+                        if any(request[key] != item for key, item in selected.items()):
+                            fail()
                 review = {'schema': REVIEW, 'operationId': operation, 'installationId': request['installationId'],
                           'requestSha256': digest(body), 'package': package['binding'],
                           'imports': {name: digest(data) for name, data in imported.items()}}
@@ -1681,7 +3416,7 @@ class EdgeInstall:
         if prior is not None:
             if metadata['certificateSha256'] == prior[2]['certificateSha256']:
                 fail()
-            if request['schema'] == TAILSCALE_REQUEST and metadata['leafExpiresAtSec'] <= prior[2]['leafExpiresAtSec']:
+            if request['schema'] in RENEWABLE_INGRESS and metadata['leafExpiresAtSec'] <= prior[2]['leafExpiresAtSec']:
                 fail()
         if attached is not None:
             return self._apply_attachment(root, directory, generation, request, package, intent, prior, attached, metadata, guard)
@@ -1778,12 +3513,12 @@ class EdgeInstall:
         operation = request['operationId']
         previous_id = prior[0]
         fence = encoded(intent)
-        binding, packet = source
-        credential = encoded({**packet, 'publicLeafSha256': metadata['certificateSha256']})
+        binding, _, effective = source
+        credential = _credential_for_leaf(effective,metadata['certificateSha256'])
         result = _result(intent, request, metadata)
         record = encoded(_attached_result(binding, result, credential))
         guard()
-        _exact_component(generation, SELECTED_ATTACH_CREDENTIAL, credential)
+        _prepare_selected_backend(generation,binding.get('attachmentSchema',SELECTED_ATTACH_SCHEMA),credential,guard)
         staged = _read(directory, 'selection.json', optional=True)
         before = {'generation': operation, 'previousGeneration': previous_id,
                   'factsSha256': digest(encoded(metadata)), 'credentialSha256': digest(credential)}
@@ -1874,8 +3609,10 @@ class EdgeInstall:
         else:
             _, _, facts, receipt = _previous(root, request['installationId'], operation, digest(complete))
             with _held_attachment_generation(root, package, request, facts, receipt, source, verify) as current:
-                if _read(directory, ATTACHED_RENEWAL) != encoded(_attached_result(source[0], receipt, current.credential())):
-                    fail()
+                with closing(publisher._Pins()) as pins:
+                    _verify_attached_receipt(pins,current.selected_generation,directory.path/ATTACHED_RENEWAL,
+                                             source[0],receipt,source[1])
+                    pins.verify()
                 self._prove_attachment(current)
             result = {'phase': 'https-transport-verified', 'operationId': operation, 'receiptSha256': digest(complete)}
         if held is not None:
@@ -1940,25 +3677,51 @@ class EdgeInstall:
         # from the console while the original local Docker daemon is offline.
         with self._scope(operation, check_local_custody=False) as (root, directory, request, package, _, _, verify, _, _):
             _absence(root, 'writer-fence.json')
-            if request['mode'] != 'local' or _prior_link(root) != operation:
+            if request['mode'] != 'local':
                 fail()
             _, review, metadata, receipt = _previous(root, request['installationId'], operation, None)
+            if _prior_link(root) != operation:
+                if request['schema'] != LOCAL_REQUEST:
+                    fail()
+                anchor = {'generation': operation, 'receiptSha256': digest(encoded(receipt)),
+                          'profileSha256': receipt['profileSha256'], 'certificateSha256': metadata['certificateSha256']}
+                with held_renewed_public_edge(anchor, request['installationId'], self.verify_package,
+                                              ingress=LOCAL_INGRESS, require_attachment=True) as edge:
+                    result = self._export_ca_result(request, edge.facts, edge.trust, edge.reference['receiptSha256'])
+                    verify()
+                    return result
             if review['package'] != package['binding']:
                 fail()
             with (_subdirectory(root, 'generations') as generations,
                   _subdirectory(generations, operation) as generation):
                 ca = _read_generation(generation, 'trust.pem')
-                if _certificate_sha(ca) != metadata['trustSha256']:
-                    fail()
+                result = self._export_ca_result(request, metadata, ca, digest(encoded(receipt)))
             verify()
-            return {'origin': request['profile']['origin'], 'caCertificatePem': ca.decode('ascii'),
-                    'caCertificateSha256': metadata['trustSha256'], 'leafExpiresAtSec': metadata['leafExpiresAtSec'],
-                    'receiptSha256': digest(encoded(receipt))}
+            return result
+
+    @staticmethod
+    def _export_ca_result(request, metadata, ca, receipt_sha):
+        if _certificate_sha(ca) != metadata['trustSha256']:
+            fail()
+        return {'origin': request['profile']['origin'], 'caCertificatePem': ca.decode('ascii'),
+                'caCertificateSha256': metadata['trustSha256'], 'leafExpiresAtSec': metadata['leafExpiresAtSec'],
+                'receiptSha256': receipt_sha}
 
 
 def run(action, operation, review, approval, *, verify_package):
+    if action == 'adopt-runtime':
+        return EdgeInstall(verify_package).adopt_runtime()
+    if action == 'migrate-layout':
+        return EdgeInstall(verify_package).migrate_layout()
     if action == 'renew-tailscale':
         return EdgeInstall(verify_package, renewal_runtime=RENEWAL_RUNTIME).renew_tailscale()
+    if action == 'renew-local':
+        return EdgeInstall(verify_package, renewal_runtime=RENEWAL_RUNTIME).renew_local()
+    if action == 'renew-private':
+        return EdgeInstall(verify_package, renewal_runtime=RENEWAL_RUNTIME).renew_private()
+    if action in ('maintain-certificates','schedule-maintenance'):
+        writer = EdgeInstall(verify_package,renewal_runtime=RENEWAL_RUNTIME)
+        return writer.maintain_certificates() if action == 'maintain-certificates' else writer.schedule_maintenance()
     writer = EdgeInstall(verify_package)
     if action == 'review':
         return writer.review(operation)
@@ -1975,6 +3738,10 @@ def run_online(inputs, selection, copy_sha, *, verify_package):
 
 def run_local(selection, copy_sha, *, verify_package):
     return EdgeInstall(verify_package).prepare_local(Path(selection), copy_sha)
+
+
+def activate_local(selection, copy_sha, *, verify_package):
+    return EdgeInstall(verify_package).activate_local(Path(selection), copy_sha)
 
 
 def run_tailscale(inputs, selection, copy_sha, *, verify_package):
@@ -2042,11 +3809,12 @@ def boot_identity():
 
 
 class RetainedEdge:
-    def __init__(self, package, request, facts, trust, reference, verify, *, key_sha256=None, relay_plan=None):
+    def __init__(self, package, request, facts, trust, reference, verify, *, key_sha256=None, relay_plan=None, runtime=None):
         self.package,self.request,self.facts,self.trust = package,request,facts,trust
         self.reference,self.verify = reference,verify
         self.key_sha256 = key_sha256
         self.relay_plan = relay_plan
+        self.runtime = runtime
 
     def context(self):
         return ssl.create_default_context(cadata=self.trust.decode('ascii')) if self.trust is not None else ssl.create_default_context()
@@ -2060,7 +3828,7 @@ class RetainedEdge:
 
 
 @contextmanager
-def held_public_edge(public, installation, verify_package, *, retain_installed=False):
+def held_public_edge(public, installation, verify_package, *, retain_installed=False,runtime_switch=False):
     """The old selected public certificate and socket remain the only edge identity."""
     with (PrivateDirectory(STATE) as root, _subdirectory(root,'generations') as generations,
           closing(publisher._Pins()) as pins, ExitStack() as resources):
@@ -2070,12 +3838,13 @@ def held_public_edge(public, installation, verify_package, *, retain_installed=F
         request,review,facts,receipt = _previous(root,installation,generation,public['receiptSha256'])
         writer = EdgeInstall(verify_package)
         binding = review.get('package')
-        use_closure = (retain_installed and os.path.lexists(STATE / RUNTIME_CLOSURES)
-                       and os.path.lexists(_runtime_closure_path(binding)))
         package, package_check = resources.enter_context(
-            writer._package(recovery_binding=binding) if use_closure else writer._package())
+            writer._package(recovery_binding=binding) if retain_installed else writer._package())
         if (review.get('package') != package['binding'] or facts['certificateSha256'] != public['certificateSha256']
                 or receipt['profileSha256'] != public['profileSha256'] or facts['leafExpiresAtSec'] <= time.time()):
+            fail()
+        runtime = _adopted_runtime(root,pins,verify_overrides=not runtime_switch) if request['schema'] in RENEWABLE_INGRESS else None
+        if runtime is not None and runtime.public_package != package['binding']:
             fail()
         with _subdirectory(generations,generation) as retained:
             profile_bytes = _read_fixed(pins,retained.path/'profile.json',0o600)
@@ -2112,13 +3881,16 @@ def held_public_edge(public, installation, verify_package, *, retain_installed=F
                         _absence(root,name)
                 verify()
                 yield RetainedEdge(package, request, facts, trust, public, verify,
-                                   key_sha256=key_sha, relay_plan=relay_plan)
+                                   key_sha256=key_sha, relay_plan=relay_plan, runtime=runtime)
                 verify()
 
 
 @contextmanager
-def held_tailscale_public_edge(anchor, installation, verify_package, *, require_attachment=False):
-    """Hold the active HTTPS leaf on the originally approved Tailscale route."""
+def held_renewed_public_edge(anchor, installation, verify_package, *, ingress, require_attachment=False,
+                             private_transition=False,runtime_switch=False):
+    """Hold the active leaf on its originally approved loopback route."""
+    if ingress not in RENEWABLE_INGRESS.values():
+        fail()
     with (PrivateDirectory(STATE) as root, _subdirectory(root, 'operations') as operations,
           closing(publisher._Pins()) as pins):
         for name in ('writer-fence.json','.writer-fence.json.pending','.active.pending'):
@@ -2127,7 +3899,9 @@ def held_tailscale_public_edge(anchor, installation, verify_package, *, require_
         if active == anchor['generation']:
             if require_attachment:
                 fail()
-            with held_public_edge(anchor, installation, verify_package, retain_installed=True) as edge:
+            with held_public_edge(anchor,installation,verify_package,retain_installed=True,runtime_switch=runtime_switch) as edge:
+                if RENEWABLE_INGRESS.get(edge.request['schema']) != ingress:
+                    fail()
                 yield edge
             return
         if not hash_value(active) or not hash_value(anchor['generation']):
@@ -2139,11 +3913,13 @@ def held_tailscale_public_edge(anchor, installation, verify_package, *, require_
                     'profileSha256': facts['profileSha256'], 'certificateSha256': facts['certificateSha256']}
         if selected['profileSha256'] != anchor['profileSha256']:
             fail()
-        with held_public_edge(selected, installation, verify_package, retain_installed=True) as edge:
+        with held_public_edge(selected,installation,verify_package,retain_installed=True,runtime_switch=runtime_switch) as edge:
             request = edge.request
             expires = edge.facts['leafExpiresAtSec']
-            if request['schema'] != TAILSCALE_REQUEST:
+            if RENEWABLE_INGRESS.get(request['schema']) != ingress:
                 fail()
+            trust_sha = edge.facts['trustSha256']
+            lineage = {active}
             while request['operationId'] != anchor['generation']:
                 previous = request['previous']
                 if previous is None:
@@ -2152,21 +3928,25 @@ def held_tailscale_public_edge(anchor, installation, verify_package, *, require_
                 # Hold the receipt and the reviewed predecessor link through live admission.
                 packet = _read_fixed(pins, parent / 'request.json', 0o600)
                 receipt = _read_fixed(pins, parent / 'complete.json', 0o600)
-                for name in ('review.json', 'approval.json', 'intent.json', 'credential-generation.json', relay_units.PLAN_FILE):
+                for name in ('review.json', 'approval.json', 'intent.json', 'credential-generation.json'):
                     _read_fixed(pins, parent / name, 0o600)
+                if ingress == TAILSCALE_INGRESS:
+                    _read_fixed(pins, parent / relay_units.PLAN_FILE, 0o600)
                 earlier, review, metadata, installed = _previous(
                     root, installation, previous['generation'], previous['receiptSha256'], request=request)
-                if (earlier['schema'] != TAILSCALE_REQUEST or earlier != _canonical(packet)
+                if (earlier['schema'] != request['schema'] or earlier != _canonical(packet)
                         or digest(receipt) != previous['receiptSha256'] or review['package'] != edge.package['binding']
-                        or metadata['leafExpiresAtSec'] >= expires):
+                        or metadata['leafExpiresAtSec'] >= expires or metadata['trustSha256'] != trust_sha
+                        or (ingress == LOCAL_INGRESS and earlier['provisioning'] != request['provisioning'])):
                     fail()
                 request = earlier
+                lineage.add(earlier['operationId'])
                 expires = metadata['leafExpiresAtSec']
             if (digest(receipt) != anchor['receiptSha256']
                     or installed['profileSha256'] != anchor['profileSha256']
                     or installed['certificateSha256'] != anchor['certificateSha256']):
                 fail()
-            attached = _validate_attached_selection(root, pins, edge)
+            attached = _validate_attached_selection(root,pins,edge,lineage,private_transition=private_transition)
             if require_attachment and not attached:
                 fail()
 
@@ -2178,87 +3958,133 @@ def held_tailscale_public_edge(anchor, installation, verify_package, *, require_
 
             verify()
             yield RetainedEdge(edge.package, edge.request, edge.facts, edge.trust, edge.reference, verify,
-                               key_sha256=edge.key_sha256, relay_plan=edge.relay_plan)
+                               key_sha256=edge.key_sha256, relay_plan=edge.relay_plan, runtime=edge.runtime)
             verify()
+
+
+def held_tailscale_public_edge(anchor, installation, verify_package, *, require_attachment=False):
+    return held_renewed_public_edge(anchor, installation, verify_package, ingress=TAILSCALE_INGRESS,
+                                    require_attachment=require_attachment)
 
 
 class EdgeAttachment:
     """Retain the original approved attachment and verify its selected credential."""
-    def __init__(self, packet, public, root, *, anchor=None):
+    def __init__(self, packet, public, root, *, anchor=None, effective=None):
         operation = packet['operationId']
         if not hash_value(operation) or not hash_value(packet['pairId']):
             fail()
         self.root,self.packet,self.public = root,packet,public
+        self.runtime = getattr(public,'runtime',None)
         self.anchor = anchor
         self.directory = root.path/ATTACHMENTS/operation
         self.profile = self.directory/'edge.json'
         self.dropin = UNIT_ROOT/(SERVICE+'.d')/ATTACH_DROPIN
         self.schema = ATTACH_SCHEMA
-        self.selected_credential = None
-        if public.request.get('schema') == TAILSCALE_REQUEST:
-            # Bind all four edge credentials to one selector for a future
-            # renewal. Replays respect the already reviewed attachment layout.
+        self.layout = self.schema
+        self.migration = None
+        self.selected_generation = None
+        self._approved_effective = effective
+        if public.request.get('schema') in RENEWABLE_INGRESS:
+            # Replay the layout already recorded by the owner approval.
             saved = _read(root,ATTACHMENT,optional=True)
             pending = _read(root,'.'+ATTACHMENT+'.pending',optional=True)
             if saved is not None and pending is not None:
                 fail()
             existing = saved if saved is not None else pending
-            self.schema = SELECTED_ATTACH_SCHEMA if existing is None else _canonical(existing).get('schema')
-            if self.schema not in (ATTACH_SCHEMA,SELECTED_ATTACH_SCHEMA):
+            self.schema = BUNDLED_ATTACH_SCHEMA if existing is None else _canonical(existing).get('schema')
+            if self.schema not in (ATTACH_SCHEMA,*RENEWABLE_ATTACHMENTS):
                 fail()
-            if self.schema == SELECTED_ATTACH_SCHEMA:
+            self.layout = self.schema
+            if existing is not None:
+                with closing(publisher._Pins()) as pins:
+                    self.migration = _migrated_layout(root,pins,existing,packet)
+                    if self.migration is not None:
+                        approved = _canonical(existing)['generation']
+                        if public.request['operationId'] == approved and self.migration['public']['generation'] != approved:
+                            fail()
+                        self.layout = BUNDLED_ATTACH_SCHEMA
+                    if self.layout == BUNDLED_ATTACH_SCHEMA and effective is None:
+                        effective = _effective_backend(root,pins,existing,packet,migration=self.migration)
+                    pins.verify()
+            if self.layout in RENEWABLE_ATTACHMENTS:
                 generation = public.request['operationId']
                 if not hash_value(generation):
                     fail()
-                self.selected_credential = root.path/'generations'/generation/SELECTED_ATTACH_CREDENTIAL
-        if anchor is not None and (self.selected_credential is None
+                self.selected_generation = root.path/'generations'/generation
+        if anchor is not None and (self.selected_generation is None and public.request['operationId'] != anchor['generation']
                 or anchor['profileSha256'] != public.reference['profileSha256']
                 or packet['publicLeafSha256'] != anchor['certificateSha256']
                 or packet['profileSha256'] != anchor['profileSha256']):
             fail()
+        self.effective = packet if effective is None else effective
+        if (self.effective != packet and (self.layout != BUNDLED_ATTACH_SCHEMA
+                or not _same_backend_owner(packet,self.effective)
+                or self.effective['publicLeafSha256'] != packet['publicLeafSha256'])):
+            fail()
 
     def credential(self):
-        if self.anchor is None:
-            return encoded(self.packet)
-        return encoded({**self.packet,'publicLeafSha256':self.public.facts['certificateSha256']})
+        leaf = self.packet['publicLeafSha256'] if self.anchor is None else self.public.facts['certificateSha256']
+        return _credential_for_leaf(self.effective,leaf)
+
+    def backend_changed(self):
+        if self.runtime is not None or self.migration is not None or self.effective != self.packet:
+            return True
+        with closing(publisher._Pins()) as pins:
+            marker = encoded(self.value())
+            restored = (_restored_layout(self.root,pins,marker) or _restored_private_edge(self.root,pins,marker)
+                        or _restored_runtime(self.root,pins,marker))
+            pins.verify()
+            return restored
 
     def bytes(self):
-        from .recovery_backend_tls import AUTHORITY_ROOT
+        return _backend_dropin(self.root.path,self.layout,self.packet)
 
-        role = AUTHORITY_ROOT/self.packet['pairId']
-        source = (self.root.path/'active'/SELECTED_ATTACH_CREDENTIAL if self.selected_credential is not None else self.profile)
-        paths = (source,role/'ca.pem',role/'client.pem',role/'client-key.pem')
-        return ('[Service]\n'+''.join(f'LoadCredential={name}:{path}\n' for name,path in zip(BACKEND_FILES,paths))).encode('ascii')
+    @property
+    def launcher(self):
+        return self.runtime.launcher if self.runtime is not None else self.public.package['launcher']
+
+    @property
+    def dropin_paths(self):
+        return (self.dropin,self.runtime.edge_path) if self.runtime is not None else (self.dropin,)
 
     def value(self):
         return {'schema':self.schema,'operationId':self.packet['operationId'],'pairId':self.packet['pairId'],
                 'installationId':self.packet['installationId'],'markerSha256':self.packet['markerSha256'],
                 'pairSha256':self.packet['pairSha256'],'edgeSha256':digest(encoded(self.packet)),
-                'dropinSha256':digest(self.bytes()),
+                'dropinSha256':digest(_backend_dropin(self.root.path,self.schema,self.packet)),
                 'generation':self.anchor['generation'] if self.anchor is not None else self.public.request['operationId']}
 
     def verify_files(self):
         value = self.value()
         self.public.verify()
         with closing(publisher._Pins()) as pins:
-            if (_read_fixed(pins,self.root.path/ATTACHMENT,0o600) != encoded(value)
+            marker = _read_fixed(pins,self.root.path/ATTACHMENT,0o600)
+            if (marker != encoded(value)
                     or _read_fixed(pins,self.root.path/('.'+ATTACHMENT+'.pending'),0o600,optional=True) is not None
                     or _read_fixed(pins,self.profile,0o600) != encoded(self.packet)
                     or _read_fixed(pins,self.dropin,0o644) != self.bytes()
-                    or set(os.listdir(pins.directory(self.dropin.parent))) != {ATTACH_DROPIN}
+                    or pins.children(self.dropin.parent,None) != {path.name for path in self.dropin_paths}
                     or _read_fixed(pins,self.directory/'public.json',0o600) != encoded(
                         self.anchor if self.anchor is not None else self.public.reference)
                     or set(os.listdir(pins.directory(self.directory,0o700))) != {'edge.json','public.json'}):
                 fail()
-            if self.selected_credential is not None:
-                pending = self.selected_credential.with_name('.'+SELECTED_ATTACH_CREDENTIAL+'.pending')
-                if (_read_fixed(pins,pending,0o600,optional=True) is not None
-                        or _read_fixed(pins,self.selected_credential,0o600) != self.credential()):
+            if self.public.request.get('schema') in RENEWABLE_INGRESS and _migrated_layout(
+                    self.root,pins,marker,self.packet) != self.migration:
+                fail()
+            if self.runtime is not None:
+                if (_read_fixed(pins,self.runtime.edge_path,0o644) != self.runtime.edge_body
+                        or _read_fixed(pins,self.runtime.listener_path,0o644) != self.runtime.listener_body
+                        or pins.children(self.runtime.listener_path.parent,None) != {RUNTIME_DROPIN}):
                     fail()
+            if (self._approved_effective is None and _effective_backend(
+                    self.root,pins,marker,self.packet,migration=self.migration) != self.effective):
+                fail()
+            if self.selected_generation is not None:
+                _verify_selected_backend(pins,self.selected_generation,self.layout,self.credential())
             pins.verify()
 
     def install(self, system, authorize):
-        if self.anchor is not None:
+        if self.anchor is not None or self.migration is not None:
             fail()
         authorize()
         self.public.verify()
@@ -2277,31 +4103,29 @@ class EdgeAttachment:
             _new_file(self.profile,encoded(self.packet),0o600)
             authorize()
             _new_file(self.directory/'public.json',encoded(self.public.reference),0o600)
-        if self.selected_credential is not None:
+        if self.selected_generation is not None:
             with (_subdirectory(self.root,'generations') as generations,
                   _subdirectory(generations,self.public.request['operationId']) as selected):
                 authorize()
                 self.public.verify()
-                _exact_component(selected,SELECTED_ATTACH_CREDENTIAL,encoded(self.packet))
+                _prepare_selected_backend(selected,self.schema,self.credential(),authorize)
                 selected.verify()
         _make_protected_directory(self.dropin.parent,private=False)
         with closing(publisher._Pins()) as files:
             if set(os.listdir(files.directory(self.dropin.parent))) - {ATTACH_DROPIN,'.'+ATTACH_DROPIN+'.pending'}:
                 fail()
-            for path, sha in zip((self.selected_credential or self.profile,*self._role_paths()),(self.value()['edgeSha256'],
-                    self.packet['caFileSha256'],self.packet['clientFileSha256'],self.packet['clientKeySha256'])):
-                if digest(_read_fixed(files,path,0o600,maximum=16384)) != sha:
-                    fail()
+            if self.schema == BUNDLED_ATTACH_SCHEMA:
+                _verify_selected_backend(files,self.selected_generation,self.schema,self.credential())
+            else:
+                source = self.selected_generation/SELECTED_ATTACH_CREDENTIAL if self.selected_generation is not None else self.profile
+                for path, sha in zip((source,*_role_paths(self.packet)),_backend_hashes(self.credential())):
+                    if digest(_read_fixed(files,path,0o600,maximum=MAX_KEY)) != sha:
+                        fail()
             files.verify()
             authorize()
             _new_file(self.dropin,self.bytes(),0o644)
             files.verify()
         self.verify_files()
-
-    def _role_paths(self):
-        from .recovery_backend_tls import AUTHORITY_ROOT
-        role = AUTHORITY_ROOT/self.packet['pairId']
-        return role/'ca.pem',role/'client.pem',role/'client-key.pem'
 
     def loaded_credentials(self, pid, attachment):
         from .recovery_https_edge import TRUST_FILES
@@ -2313,8 +4137,7 @@ class EdgeAttachment:
             profile = digest(encoded(self.public.request['profile']))
             expected = dict(zip(TRUST_FILES,(profile,self.public.facts['chainSha256'],self.public.key_sha256)))
             if attachment is self:
-                expected.update(zip(BACKEND_FILES,(digest(self.credential()),self.packet['caFileSha256'],
-                                                   self.packet['clientFileSha256'],self.packet['clientKeySha256'])))
+                expected.update(zip(BACKEND_FILES,_backend_hashes(self.credential())))
             limits = dict(zip((*TRUST_FILES,*BACKEND_FILES),(2048,65536,MAX_KEY,4096,MAX_KEY,MAX_KEY,MAX_KEY)))
             if set(os.listdir(fd)) != set(expected):
                 fail()
@@ -2333,7 +4156,7 @@ class EdgeAttachment:
 
     def _reload_state(self, system):
         service = system.show(SERVICE,('NeedDaemonReload','DropInPaths'))
-        if service['NeedDaemonReload'] not in ('yes','no') or service['DropInPaths'] not in ('',str(self.dropin)):
+        if service['NeedDaemonReload'] not in ('yes','no') or service['DropInPaths'] not in ('',' '.join(map(str,self.dropin_paths))):
             fail()
         return service
 
@@ -2352,7 +4175,7 @@ class EdgeAttachment:
         self.verify_files()
         public = self.public
         service = self._reload_state(system)
-        if service != {'NeedDaemonReload':'no','DropInPaths':str(self.dropin)}:
+        if service != {'NeedDaemonReload':'no','DropInPaths':' '.join(map(str,self.dropin_paths))}:
             authorize()
             self.verify_files()
             system.verify_files(public.package,public.request)
@@ -2364,7 +4187,7 @@ class EdgeAttachment:
         if state['ActiveState'] == 'active':
             pid, invocation = _reported_worker(state)
             if [int(pid),invocation] == prior[:2]:
-                observed = _worker_identity(state,public.package['launcher'])
+                observed = _worker_identity(state,self.launcher)
                 if [int(observed[0]),observed[1],int(observed[2])] != prior:
                     fail()
                 authorize()
@@ -2407,7 +4230,7 @@ class EdgeAttachment:
         state = system.loaded(public.package,public.request,socket_active=True,attachment=attachment)
         if ready is not None and _reported_worker(state) != ready:
             fail()
-        pid, invocation, began = _worker_identity(state,public.package['launcher'])
+        pid, invocation, began = _worker_identity(state,self.launcher)
         config = public.request['profile']
         port = urlsplit(config['origin']).port
         # A pre-projection receipt cannot authorize this observation or its rollback.
@@ -2418,7 +4241,7 @@ class EdgeAttachment:
         if attachment is self:
             self.verify_files()
         if _worker_identity(system.loaded(public.package,public.request,socket_active=True,attachment=attachment),
-                            public.package['launcher']) != (pid,invocation,began):
+                            self.launcher) != (pid,invocation,began):
             fail()
         return details
 

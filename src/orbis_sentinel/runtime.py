@@ -43,7 +43,7 @@ _HOST_ACTIVATION_ACTIONS = ('prepare-activation', 'arm-activation', 'collect-act
 
 
 @contextmanager
-def _held_recovery_writer(name, *, retained_transport=False):
+def _held_recovery_writer(name, *, retained_transport=False, local_renewal=False, private_renewal=False, maintenance=False):
     from contextlib import closing
     from types import ModuleType
     from . import host_source_publication as publication
@@ -59,7 +59,12 @@ def _held_recovery_writer(name, *, retained_transport=False):
             if name not in ('recovery_tailscale', 'recovery_tailscale_boot', 'recovery_https_install'):
                 publication.fail()
             from .recovery_https_install import retained_transport_runtime
-            evidence = retained_transport_runtime(pins, renewal=name == 'recovery_https_install')
+            modes = {'local_renewal':local_renewal}
+            if private_renewal:
+                modes['private_renewal'] = True
+            if maintenance:
+                modes['maintenance'] = True
+            evidence = retained_transport_runtime(pins,renewal=name == 'recovery_https_install',**modes)
         retained = evidence
         if evidence is None:
             publication._activation_lock(pins)
@@ -90,11 +95,23 @@ def _run_host_activation(action, operation, review, plan, *, request, packet, ap
         with _held_recovery_writer('bootstrap_host_transition') as (module, verify):
             result = module.run(action, operation, review, plan, request=request, packet=packet, approval=approval,
                                 verify_package=verify)
+        if action == 'release-activation' and result.get('phase') == 'paired-published':
+            _schedule_after_publication()
         print(json.dumps(result))
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, EOFError, KeyboardInterrupt):
         print('Host recovery activation needs reconciliation. Preserve the existing protected hold.', file=sys.stderr)
         return 1
+
+
+def _schedule_after_publication():
+    try:
+        with _held_recovery_writer('recovery_https_install',retained_transport=True,maintenance=True) as (module,verify):
+            result = module.run('schedule-maintenance',None,None,None,verify_package=verify)
+        if result['phase'] == 'maintenance-renewal-pending':
+            raise ValueError('Renewal is already pending')
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,EOFError,subprocess.SubprocessError):
+        print('Recovery is published. Certificate maintenance needs attention.',file=sys.stderr)
 
 
 def _run_worker_provision(action, operation, publication_sha, review, approval):
@@ -125,22 +142,46 @@ def _run_listener_install(action, operation, publication_sha, worker_sha, port, 
 def _run_https_install(action, operation, review, approval, *, selection=None, copy_sha=None):
     import json
     try:
-        loader = (_held_recovery_writer('recovery_https_install', retained_transport=True) if action == 'renew-tailscale'
-                  else _held_recovery_writer('recovery_https_install'))
+        if action == 'renew-local':
+            loader = _held_recovery_writer('recovery_https_install', retained_transport=True, local_renewal=True)
+        elif action == 'renew-tailscale':
+            loader = _held_recovery_writer('recovery_https_install', retained_transport=True)
+        elif action == 'renew-private':
+            loader = _held_recovery_writer('recovery_https_install', retained_transport=True, private_renewal=True)
+        elif action in ('maintain-certificates','schedule-maintenance'):
+            loader = _held_recovery_writer('recovery_https_install',retained_transport=True,maintenance=True)
+        else:
+            loader = _held_recovery_writer('recovery_https_install')
         with loader as (module, verify):
             if action == 'prepare-online':
                 result = module.run_online(operation, selection, copy_sha, verify_package=verify)
             elif action == 'prepare-local':
                 result = module.run_local(selection, copy_sha, verify_package=verify)
+            elif action == 'activate-local':
+                result = module.activate_local(selection, copy_sha, verify_package=verify)
             elif action == 'prepare-tailscale':
                 result = module.run_tailscale(operation, selection, copy_sha, verify_package=verify)
             else:
                 result = module.run(action, operation, review, approval, verify_package=verify)
         print(json.dumps(result))
-        return int(action == 'renew-tailscale' and result['phase'].startswith('https-rotation-rolled-back'))
+        if action == 'migrate-layout':
+            return int(result['phase'] in ('layout-renewal-pending','layout-rolled-back'))
+        if action == 'adopt-runtime':
+            return int(result['phase'] in ('runtime-renewal-pending','runtime-rolled-back','runtime-upgrade-required'))
+        if action in ('maintain-certificates','schedule-maintenance'):
+            return int(result['phase'] in ('maintenance-renewal-pending','maintenance-rolled-back'))
+        return int(action in ('renew-local','renew-tailscale','renew-private') and 'rolled-back' in result['phase'])
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, EOFError, subprocess.SubprocessError, KeyboardInterrupt):
         if action == 'renew-tailscale':
             print('Tailscale recovery certificate renewal needs attention. Check the dedicated node connection, device key and HTTPS settings.', file=sys.stderr)
+        elif action == 'renew-local':
+            print('Local recovery certificate renewal needs attention. Check the retained localhost transport.', file=sys.stderr)
+        elif action == 'renew-private':
+            print('Private recovery certificate renewal needs attention. Preserve the retained renewal transaction.', file=sys.stderr)
+        elif action == 'migrate-layout':
+            print('Recovery credential migration needs attention. Preserve the retained migration transaction.', file=sys.stderr)
+        elif action in ('maintain-certificates','schedule-maintenance'):
+            print('Recovery certificate maintenance needs attention. Check the retained renewal transaction.',file=sys.stderr)
         else:
             print('Recovery HTTPS setup needs reconciliation. Preserve its protected operation.', file=sys.stderr)
         return 1
@@ -243,6 +284,8 @@ def main(argv=None):
                         help="prepare an independently trusted recovery HTTPS request from protected installer inputs")
     source.add_argument("--prepare-local-recovery-https", action="store_true",
                         help="prepare independent localhost recovery HTTPS from the installed Host copy")
+    source.add_argument("--activate-local-recovery-https", action="store_true",
+                        help="configure default localhost recovery HTTPS from the verified installed Host copy")
     source.add_argument("--prepare-tailscale-recovery-https", metavar="PRIVATE_DIRECTORY",
                         help="prepare a certificate review for an independently enrolled Tailscale recovery node")
     source.add_argument("--review-recovery-https", metavar="OPERATION_ID")
@@ -250,6 +293,18 @@ def main(argv=None):
     source.add_argument("--export-recovery-https-ca", metavar="OPERATION_ID")
     source.add_argument("--renew-tailscale-recovery-https", action="store_true",
                         help="renew the published dedicated Tailscale recovery certificate when due")
+    source.add_argument("--renew-local-recovery-https", action="store_true",
+                        help="renew the published localhost recovery certificate when due")
+    source.add_argument("--renew-private-recovery-tls", action="store_true",
+                        help="renew Sentinel’s approved private recovery TLS pair when due")
+    source.add_argument("--migrate-recovery-credential-layout", action="store_true",
+                        help="migrate the approved recovery edge to bundled credentials")
+    source.add_argument("--adopt-recovery-runtime", action="store_true",
+                        help="switch both recovery services to the verified installed Sentinel package")
+    source.add_argument("--maintain-recovery-certificates", action="store_true",
+                        help="run the retained private TLS and localhost certificate maintenance")
+    source.add_argument("--enable-recovery-certificate-maintenance", action="store_true",
+                        help="schedule maintenance for the published recovery owner")
     source.add_argument("--bootstrap", choices=('prepare-plan', 'stage', 'status', 'prepare-key', 'save-key', 'acknowledge-key',
                                                'authorize-browser', 'revoke-browser',
                                                *_HOST_ACTIVATION_ACTIONS),
@@ -290,10 +345,22 @@ def main(argv=None):
     other_modes = (*bootstrap_args, args.paths, args.observer_socket, args.upgrade_observer_socket)
     unrelated = (*other_modes, args.installer_selection, args.host_copy_sha256)
     https_inputs = (args.https_review_sha256, args.https_approval_sha256)
-    if args.renew_tailscale_recovery_https:
+    if args.migrate_recovery_credential_layout or args.adopt_recovery_runtime:
+        if any(value is not None for value in (*unrelated,*worker_inputs,*listener_inputs,*listener_origin,*https_inputs)):
+            parser.error('Recovery credential migration uses its fixed protected installation inputs.')
+        action = 'adopt-runtime' if args.adopt_recovery_runtime else 'migrate-layout'
+        return _run_https_install(action,None,None,None)
+    if args.enable_recovery_certificate_maintenance or args.maintain_recovery_certificates:
+        if any(value is not None for value in (*unrelated,*worker_inputs,*listener_inputs,*listener_origin,*https_inputs)):
+            parser.error('Recovery maintenance uses its fixed protected installation inputs.')
+        action = 'schedule-maintenance' if args.enable_recovery_certificate_maintenance else 'maintain-certificates'
+        return _run_https_install(action,None,None,None)
+    if args.renew_tailscale_recovery_https or args.renew_local_recovery_https or args.renew_private_recovery_tls:
         if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
-            parser.error('Tailscale recovery renewal uses its fixed protected installation inputs.')
-        return _run_https_install('renew-tailscale', None, None, None)
+            parser.error('Recovery renewal uses its fixed protected installation inputs.')
+        action = ('renew-private' if args.renew_private_recovery_tls else
+                  'renew-local' if args.renew_local_recovery_https else 'renew-tailscale')
+        return _run_https_install(action, None, None, None)
     if args.enable_recovery_tailscale_boot or args.revalidate_recovery_tailscale_boot:
         if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
             parser.error('Tailscale boot uses its fixed protected installation inputs.')
@@ -318,12 +385,13 @@ def main(argv=None):
                           else ('prepare-tailscale', args.prepare_tailscale_recovery_https))
         return _run_https_install(action, inputs, None, None,
                                   selection=args.installer_selection, copy_sha=args.host_copy_sha256)
-    if args.prepare_local_recovery_https:
+    if args.prepare_local_recovery_https or args.activate_local_recovery_https:
         from .bootstrap_source import hash_value
         if (any(value is not None for value in (*other_modes, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs))
                 or args.installer_selection is None or not hash_value(args.host_copy_sha256)):
             parser.error('Local HTTPS preparation requires the installer selection and exact installed-copy receipt.')
-        return _run_https_install('prepare-local', None, None, None,
+        action = 'activate-local' if args.activate_local_recovery_https else 'prepare-local'
+        return _run_https_install(action, None, None, None,
                                   selection=args.installer_selection, copy_sha=args.host_copy_sha256)
     https_operation = args.review_recovery_https or args.apply_recovery_https or args.export_recovery_https_ca
     if args.recovery_https_edge or https_operation is not None:

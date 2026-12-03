@@ -28,6 +28,7 @@ TRUST_FILES = ('edge-profile', 'edge-chain', 'edge-key')
 BACKEND_FILES = ('backend-profile','backend-ca','backend-client','backend-client-key')
 PENDING_GETS = {BASE+'/',*{ASSETS+name for name in _ASSETS},API+'/session',API+'/options'}
 PAIR_SCHEMA = 'orbis.sentinel-recovery-backend-edge.v1'
+SUCCESSOR_PAIR_SCHEMA = 'orbis.sentinel-recovery-backend-edge.v2'
 JSON = 'application/json; charset=utf-8'
 HTML = 'text/html; charset=utf-8'
 COOKIE_NAMES = tuple('__Host-orbis-sentinel-' + name for name in ('binding', 'session', 'csrf'))
@@ -237,8 +238,18 @@ def _response_cookies(values):
     return values
 
 
+def backend_server_name(generation=None):
+    if generation is None:
+        return BACKEND_NAME
+    if not hash_value(generation):
+        fail()
+    return f'{generation[:32]}.{generation[32:]}.{BACKEND_NAME}'
+
+
 class BackendTLS:
     """A future retained admission must supply this exact private TLS peer."""
+
+    _server_name = BACKEND_NAME
 
     def __init__(self, ca_pem, leaf_sha256):
         if type(ca_pem) is not str or not 0 < len(ca_pem) <= 16384 or not hash_value(leaf_sha256):
@@ -248,7 +259,7 @@ class BackendTLS:
         self._leaf = leaf_sha256
 
     def authenticate(self, connection):
-        secured = self._tls.wrap_socket(connection, server_hostname=BACKEND_NAME)
+        secured = self._tls.wrap_socket(connection, server_hostname=self._server_name)
         if digest(secured.getpeercert(binary_form=True)) != self._leaf:
             secured.close()
             fail()
@@ -265,11 +276,20 @@ def _leaf_hash(pem):
 class PendingBackendTLS(BackendTLS):
     """Retained private TLS pair with a signed-out path before publication."""
     def __init__(self, envelope, credentials, config, profile_body, public_chain, check):
+        if type(envelope) is not dict:
+            fail()
+        schema = envelope.get('schema')
+        successor = schema == SUCCESSOR_PAIR_SCHEMA
         hashes = {'operationId','installationId','pairId','markerSha256','pairSha256','profileSha256',
                   'publicLeafSha256','serverLeafSha256','clientLeafSha256','clientFileSha256',
                   'caFileSha256','clientKeySha256'}
-        if (type(envelope) is not dict or set(envelope) != hashes|{'schema','origin','listenPort','notBeforeSec','notAfterSec'}
-                or envelope['schema'] != PAIR_SCHEMA or not all(hash_value(envelope[key]) for key in hashes)
+        if successor:
+            hashes |= {'generationId','materialSha256'}
+        if (schema not in (PAIR_SCHEMA,SUCCESSOR_PAIR_SCHEMA)
+                or set(envelope) != hashes|{'schema','origin','listenPort','notBeforeSec','notAfterSec'}
+                or not all(hash_value(envelope[key]) for key in hashes)
+                or (successor and (envelope['generationId'] == envelope['pairId']
+                                   or envelope['materialSha256'] == envelope['pairSha256']))
                 or envelope['origin'] != config['origin'] or envelope['listenPort'] != config['upstreamPort']
                 or envelope['profileSha256'] != digest(profile_body) or envelope['publicLeafSha256'] != _leaf_hash(public_chain)):
             fail()
@@ -295,6 +315,7 @@ class PendingBackendTLS(BackendTLS):
         context.load_cert_chain(f'{descriptors}/{client[0]}',f'{descriptors}/{key[0]}')
         self._tls = context
         self._leaf = envelope['serverLeafSha256']
+        self._server_name = backend_server_name(envelope.get('generationId'))
         self.verify()
 
     def verify(self):
