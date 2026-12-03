@@ -72,12 +72,14 @@ def _read_fixed(pins, path, mode, *, optional=False, maximum=16384):
     return body
 
 
-def _new_file(path, body, mode):
+def _new_file(path, body, mode, *, maximum=16384):
     """Publish exact absent-target bytes, or resume their exact pending write."""
+    if not 0 < len(body) <= maximum:
+        fail()
     temporary = path.with_name('.' + path.name + '.pending')
     with closing(publisher._Pins()) as pins:
-        current = _read_fixed(pins, path, mode, optional=True)
-        staged = _read_fixed(pins, temporary, mode, optional=True)
+        current = _read_fixed(pins, path, mode, optional=True, maximum=maximum)
+        staged = _read_fixed(pins, temporary, mode, optional=True, maximum=maximum)
         if current is not None:
             if current != body or staged is not None:
                 fail()
@@ -92,7 +94,7 @@ def _new_file(path, body, mode):
                 stream.write(body)
                 stream.flush()
                 os.fsync(stream.fileno())
-            staged = _read_fixed(pins, temporary, mode)
+            staged = _read_fixed(pins, temporary, mode, maximum=maximum)
         if staged != body:
             fail()
         fd, identity, _, _ = pins.files[temporary]
@@ -103,7 +105,7 @@ def _new_file(path, body, mode):
         os.replace(temporary.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
         os.fsync(parent)
     with closing(publisher._Pins()) as pins:
-        if _read_fixed(pins, path, mode) != body:
+        if _read_fixed(pins, path, mode, maximum=maximum) != body:
             fail()
         pins.verify()
 

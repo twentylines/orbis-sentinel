@@ -310,6 +310,39 @@ class InstallerTests(unittest.TestCase):
             'receiptSha256': prior['receiptSha256']}, **kwargs)
         return self.approve(operation, folder, request)
 
+    def test_recovery_review_resumes_large_activation_and_retains_its_exact_package(self):
+        package_state = self.area / 'package-state'
+        package_state.mkdir(mode=0o700)
+        self.start(mock.patch.object(install.publisher, 'STATE', package_state))
+        member = {'bytes': 1, 'sha256': 'e' * 64}
+        files = {name: member for name in install.EDGE_PACKAGE_MEMBERS}
+        files.update({f'src/orbis_sentinel/recovery_module_fixture_{index:03}.py': member for index in range(115)})
+        installation = {'schema': 'orbis-sentinel.installation.v1', 'version': '1.0.0',
+                        'sourceCommit': '4' * 40, 'sha256': '3' * 64, 'files': files}
+        activation = 'f' * 32
+        body = encoded({'schema': 'orbis-sentinel.activation.v1', 'id': activation, 'phase': 'complete',
+                        'candidate': installation, 'previous': {**installation, 'version': '0.9.0'}, 'previousUnits': {}})
+        evidence = {'activationId': activation, 'installation': installation,
+                    'activationSha256': digest(body), 'admissionSha256': 'b' * 64}
+        closure_body = encoded(evidence)
+        self.assertGreater(len(body), 16384)
+        self.assertGreater(len(closure_body), 16384)
+        self.write(package_state / 'activation.json', body)
+        pending = package_state / f'.result-{activation}.json.pending'
+        self.write(pending, body)
+        self.start(mock.patch.object(install.publisher, '_producer', return_value=evidence))
+        binding = install._edge_package_binding(installation)
+        self.package.update({'producer': evidence, 'binding': binding})
+        folder, _ = self.draft(INSTALL)
+
+        result = self.writer.review(INSTALL)
+        self.assertEqual(result['phase'], 'https-awaits-approval')
+        self.assertFalse(pending.exists())
+        self.assertEqual((package_state / f'result-{activation}.json').read_bytes(), body)
+        self.assertEqual(install._runtime_closure_path(binding).read_bytes(), closure_body)
+        self.assertEqual(digest((folder / 'review.json').read_bytes()), result['reviewSha256'])
+        self.assertEqual(self.writer.review(INSTALL), result)
+
     def test_pending_or_committed_backend_attachment_holds_ordinary_rotation(self):
         directory,request = self.draft(INSTALL)
         args = self.approve(INSTALL,directory,request)

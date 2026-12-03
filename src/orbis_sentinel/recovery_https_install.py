@@ -968,8 +968,8 @@ def _retain_runtime(root, package):
         if digest(body) != evidence['activationSha256']:
             fail()
         pins.verify()
-        _new_file(outcome,body,0o600)
-        _new_file(_runtime_closure_path(binding), encoded(evidence), 0o600)
+        _new_file(outcome, body, 0o600, maximum=publisher.MAX_FILE)
+        _new_file(_runtime_closure_path(binding), encoded(evidence), 0o600, maximum=publisher.MAX_FILE)
         pins.verify()
 
 
