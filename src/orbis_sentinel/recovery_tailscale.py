@@ -34,6 +34,8 @@ LOGIN = re.compile(r'[a-zA-Z0-9_+.%-]+@[a-zA-Z0-9][a-zA-Z0-9.-]*\Z')
 TAILNET = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._+-]{0,252}\Z')
 NODE_ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 NODE_KEY = re.compile(r'nodekey:[a-f0-9]{64}\Z')
+POLICY_CREDENTIAL_VALUE = re.compile(r'[A-Za-z0-9_.~+/-]{16,4096}=*\Z')
+POLICY_SCOPES = ('policy_file:read', 'devices:core:read', 'devices:posture_attributes:read')
 POLICY_FIELDS = frozenset({
     'acls', 'grants', 'groups', 'hosts', 'ipsets', 'nodeAttrs', 'postures', 'defaultSrcPosture',
     'ssh', 'tests', 'sshTests', 'tagOwners', 'autoApprovers', 'derpMap', 'disableIPv4', 'attrConfig',
@@ -602,6 +604,49 @@ def _control_request(token, action, endpoint, *, limit, body=None):
                              'Content-Type': 'application/json'})
 
 
+def _policy_credential(body):
+    """Read a fixed bearer or issue short-lived tokens within this held verification."""
+    value = body.decode('ascii').removesuffix('\n')
+    if POLICY_CREDENTIAL_VALUE.fullmatch(value):
+        return lambda: value
+    try:
+        config = decode(body)
+    except ValueError:
+        _refuse('The protected Tailscale read credential has an invalid shape.')
+    if (set(config) != {'clientId', 'clientSecret'} or not _matches(NODE_ID, config['clientId'])
+            or type(config['clientSecret']) is not str or not POLICY_CREDENTIAL_VALUE.fullmatch(config['clientSecret'])):
+        _refuse('The protected Tailscale read credential has an invalid shape.')
+    requested_scope = ' '.join(POLICY_SCOPES)
+    form = urlencode({'grant_type': 'client_credentials', 'client_id': config['clientId'],
+                      'client_secret': config['clientSecret'], 'scope': requested_scope}).encode('ascii')
+    access = None
+    renew_at = 0
+
+    def current():
+        nonlocal access, renew_at
+        now = time.monotonic()
+        if access is not None and now < renew_at:
+            return access
+        raw, _ = _request(HTTPSConnection(POLICY_API, timeout=TIMEOUT, context=ssl.create_default_context()),
+                          'POST', '/api/v2/oauth/token', body=form, limit=8192,
+                          headers={'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded'})
+        result = decode(raw)
+        token = result.get('access_token')
+        token_type = result.get('token_type')
+        lifetime = result.get('expires_in')
+        scope = result.get('scope', requested_scope)
+        if (type(token) is not str or not POLICY_CREDENTIAL_VALUE.fullmatch(token)
+                or type(token_type) is not str or token_type.casefold() != 'bearer'
+                or type(lifetime) is not int or lifetime <= 0
+                or type(scope) is not str or set(scope.split()) != set(POLICY_SCOPES)):
+            _refuse('Tailscale did not return a scoped recovery-policy credential.')
+        access = token
+        renew_at = now + min(lifetime, 3600) - 30
+        return access
+
+    return current
+
+
 def _verify_control_node(config, token, hostname, addresses, node_key):
     endpoint = 'device/' + quote(config['nodeId'], safe='')
     body, _ = _control_request(token, 'GET', endpoint, limit=MAX_LOCAL)
@@ -649,10 +694,7 @@ def held_policy_scope(inputs, verify_package, *, gated=False):
         config, administrators, denied = _check_configuration(request.body)
         if gated and config['schema'] != GATED_SCHEMA:
             _refuse('Tailscale recovery installation requires the reviewed separate relay.')
-        token = credential.body.removesuffix(b'\n')
-        if re.fullmatch(rb'[A-Za-z0-9_.~+/-]{16,4096}=*', token) is None:
-            _refuse('The protected Tailscale read credential has an invalid shape.')
-        token = token.decode('ascii')
+        get_token = _policy_credential(credential.body)
         retain = held_tailscale_public_edge if config['schema'] == GATED_SCHEMA else held_public_edge
         with retain(config['edge'], config['installationId'], verify_package) as edge:
             origin = _selected_origin(edge, config)
@@ -663,11 +705,13 @@ def held_policy_scope(inputs, verify_package, *, gated=False):
                 credential.verify()
 
             def confirm():
+                verify_inputs()
                 with PrivateDirectory(SOCKET_DIR) as daemon:
                     system.observe_socket(edge.package, edge.request, active=True)
                     edge.probe()
                     observed = _observe_node(daemon, config, origin.hostname, origin.port)
                     _, addresses, node_key = observed
+                    token = get_token()
                     _verify_control_node(config, token, origin.hostname, addresses, node_key)
                     policy = _verify_active_policy(config, token, addresses, origin.port, administrators, denied)
                     if observed != _observe_node(daemon, config, origin.hostname, origin.port):

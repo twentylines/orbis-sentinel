@@ -16,7 +16,7 @@ import threading
 import time
 from types import SimpleNamespace
 from unittest import TestCase, mock, skipUnless
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from orbis_sentinel import recovery_https_edge as edge, recovery_tailscale as tailscale, runtime
 from orbis_sentinel.bootstrap_source import decode, digest, encoded
@@ -168,6 +168,72 @@ class TailnetPolicyTests(TestCase):
                        [(body, None)]):
             with mock.patch.object(tailscale, '_policy_api', side_effect=failed), self.assertRaises(ValueError):
                 tailscale._verify_active_policy(CONFIG, 'fixture', ADDRESSES, PORT, ADMINS, {DENIED})
+
+
+class TailnetPolicyCredentialTests(TestCase):
+    secret = 'synthetic-client-secret'
+    config = {'clientId': 'fictitiousClient', 'clientSecret': secret}
+    first_token = 'synthetic-access-token-one'
+    response = {'access_token': first_token, 'token_type': 'Bearer', 'expires_in': 3600}
+
+    def test_existing_bearer_works_without_contacting_oauth_endpoint(self):
+        with mock.patch.object(tailscale, '_request') as request:
+            token = tailscale._policy_credential(b'synthetic-fixed-bearer\n')
+            self.assertEqual(token(), 'synthetic-fixed-bearer')
+            request.assert_not_called()
+
+    def test_issues_and_refreshes_minimum_scope_tokens(self):
+        second_token = 'synthetic-access-token-two'
+        scope = ' '.join(reversed(tailscale.POLICY_SCOPES))
+        replies = [(encoded(self.response), None),
+                   (encoded({**self.response, 'access_token': second_token, 'scope': scope}), None)]
+        with (mock.patch.object(tailscale, '_request', side_effect=replies) as request,
+              mock.patch.object(tailscale, 'HTTPSConnection') as https,
+              mock.patch.object(tailscale.time, 'monotonic', side_effect=[100, 150, 3670])):
+            token = tailscale._policy_credential(encoded(self.config))
+            request.assert_not_called()
+            self.assertEqual(token(), self.first_token)
+            self.assertEqual(token(), self.first_token)
+            self.assertEqual(token(), second_token)
+        self.assertEqual(request.call_count, 2)
+        for call in request.call_args_list:
+            self.assertEqual(call.args, (https.return_value, 'POST', '/api/v2/oauth/token'))
+            self.assertEqual(call.kwargs['headers'], {
+                'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded',
+            })
+            self.assertEqual(parse_qs(call.kwargs['body'].decode('ascii')), {
+                'grant_type': ['client_credentials'], 'client_id': [self.config['clientId']],
+                'client_secret': [self.secret], 'scope': ['policy_file:read devices:core:read devices:posture_attributes:read'],
+            })
+        self.assertEqual(https.call_count, 2)
+        for call in https.call_args_list:
+            self.assertEqual(call.args, ('api.tailscale.com',))
+            self.assertTrue(call.kwargs['context'].check_hostname)
+            self.assertEqual(call.kwargs['context'].verify_mode, ssl.CERT_REQUIRED)
+
+    def test_refuses_broader_tokens_and_invalid_credentials_without_fallback(self):
+        for change in ({'scope': 'all'}, {'scope': 'policy_file:read'}, {'expires_in': 0},
+                       {'expires_in': True}, {'token_type': 'Basic'}, {'access_token': 'malformed\ntoken'}):
+            with (self.subTest(change=change),
+                  mock.patch.object(tailscale, '_request', return_value=(encoded({**self.response, **change}), None)),
+                  self.assertRaisesRegex(ValueError, 'scoped recovery-policy credential')):
+                tailscale._policy_credential(encoded(self.config))()
+        for credentials in ({**self.config, 'tokenUrl': 'https://unrelated.example.test'}, {'clientId': 'only'},
+                            {**self.config, 'clientSecret': 'with\nnewline'}, {**self.config, 'clientId': '../other'}):
+            with (self.subTest(credentials=credentials), mock.patch.object(tailscale, '_request') as request,
+                  self.assertRaisesRegex(ValueError, 'invalid shape')):
+                tailscale._policy_credential(encoded(credentials))
+                request.assert_not_called()
+
+    def test_refresh_refusal_cannot_send_old_token(self):
+        replies = [(encoded(self.response), None), OSError('provider unavailable')]
+        with (mock.patch.object(tailscale, '_request', side_effect=replies) as request,
+              mock.patch.object(tailscale.time, 'monotonic', side_effect=[0, 3600])):
+            token = tailscale._policy_credential(encoded(self.config))
+            self.assertEqual(token(), self.first_token)
+            with self.assertRaisesRegex(OSError, 'provider unavailable'):
+                token()
+        self.assertEqual(request.call_count, 2)
 
 
 class TailnetTransportTests(TestCase):
