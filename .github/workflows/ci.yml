@@ -4,21 +4,31 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  CORE_ACCEPTANCE_COMMIT: 2695bb85029cf25759bae526bd872d7a6b093c5e
+
 jobs:
   capture-page:
+    if: >-
+      github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22.23.4'
       - name: Test capture page
         run: node --test tests/test_capture_page.mjs tests/test_recovery_page.mjs
   tests:
+    if: >-
+      github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +37,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Fetch the pinned Core credential fence contract
         env:
           CORE_CONTRACT_COMMIT: ebafc0977a2421e57ebd1ce0cbf81813ff3f90d5
@@ -68,3 +80,153 @@ jobs:
           export TMPDIR
           trap 'rm -rf -- "$TMPDIR"' EXIT
           python -m unittest discover -s tests -v
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+
+  staged-sentinel-recovery:
+    if: >-
+      github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: sentinel
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: twentylines/orbis
+          ref: ${{ env.CORE_ACCEPTANCE_COMMIT }}
+          path: core
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Qualify the unsigned candidate and exercise Core backup and recovery
+        shell: bash
+        run: |
+          temp="$(mktemp -d "${GITHUB_WORKSPACE:?}/.t.XXXXXX")"
+          trap 'rm -rf -- "$temp"' EXIT
+          export TMPDIR="$temp"
+          python3 -B sentinel/packaging/qualify_release.py --source sentinel --output "$temp/candidate"
+          shopt -s nullglob
+          runtimes=("$temp"/candidate/staged/*/src/orbis_sentinel)
+          test "${#runtimes[@]}" = 1
+          test -d "${runtimes[0]}"
+          export ORBIS_RECOVERY_TEST_RUNTIME="${runtimes[0]}"
+          export PYTHONPATH="${runtimes[0]%/orbis_sentinel}:$GITHUB_WORKSPACE/sentinel/tests"
+          cd core/scripts
+          python3 -B -m unittest -v \
+            test_orbis_backup_archive_capability \
+            test_orbis_host_retained_restore \
+            test_orbis_host_recovery_admission \
+            test_orbis_host_recovery_origin \
+            test_orbis_sentinel_install_flow
+
+  core-app-migration:
+    # The real engine fixture uses sudo. This job checks out only the pinned Core source.
+    if: >-
+      github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      XDG_CACHE_HOME: ${{ github.workspace }}/.orbis-engine-cache
+      BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.orbis-engine-cache/bun
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: ${{ github.workspace }}/.orbis-engine-cache/transpiler
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: twentylines/orbis
+          ref: ${{ env.CORE_ACCEPTANCE_COMMIT }}
+          persist-credentials: false
+      - name: Prepare checkout-local temporary storage
+        run: |
+          mkdir -p "$XDG_CACHE_HOME/tmp"
+          echo "TMPDIR=$XDG_CACHE_HOME/tmp" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/install-dependencies
+      - name: Pull the immutable database fixture
+        run: docker pull --quiet docker.io/library/postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 # renovate: tag=16.16-bookworm
+      - name: Verify real migration execution and data recovery
+        shell: bash
+        run: |
+          fixture_parent="$(mktemp -d "${GITHUB_WORKSPACE:?}/.orbis-engine-XXXXXX")"
+          trap 'if test -f "$fixture_parent/cleanup-complete"; then sudo --non-interactive rm -rf -- "$fixture_parent"; fi' EXIT
+          node_binary="$(command -v node)"
+          cd packages/backend
+          sudo --non-interactive env TMPDIR="$fixture_parent" \
+            ORBIS_MIGRATION_ENGINE_TEST=1 ORBIS_MIGRATION_TEST_ROOT="$fixture_parent" \
+            "$node_binary" node_modules/vitest/vitest.mjs run --config vitest.engine.config.mts
+
+  core-app-update:
+    if: >-
+      github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: docker.io/library/postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      rabbitmq:
+        image: docker.io/library/rabbitmq:4-alpine@sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: twentylines/orbis
+          ref: ${{ env.CORE_ACCEPTANCE_COMMIT }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-dependencies
+      - run: bun run test:integration
+
+  dependency-acceptance:
+    name: ${{ github.event_name == 'pull_request' && 'Dependency acceptance' || 'Manual dependency qualification' }}
+    if: >-
+      always() && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main'))
+    needs: [capture-page, tests, dependency-review, staged-sentinel-recovery, core-app-migration, core-app-update]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every dependency acceptance job
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CAPTURE: ${{ needs.capture-page.result }}
+          TESTS: ${{ needs.tests.result }}
+          REVIEW: ${{ needs.dependency-review.result }}
+          RECOVERY: ${{ needs.staged-sentinel-recovery.result }}
+          MIGRATION: ${{ needs.core-app-migration.result }}
+          UPDATE: ${{ needs.core-app-update.result }}
+        shell: bash
+        run: |
+          test "$CAPTURE" = success
+          test "$TESTS" = success
+          case "$EVENT_NAME" in
+            pull_request) test "$REVIEW" = success ;;
+            workflow_dispatch)
+              test "$REVIEW" = skipped
+              echo 'Dependency diff review is PR-only. This manual run qualifies the main checkout.'
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$RECOVERY" = success
+          test "$MIGRATION" = success
+          test "$UPDATE" = success
