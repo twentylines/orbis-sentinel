@@ -1,6 +1,6 @@
 # Pinned publisher verifier
 
-A new Linux installation can prepare its publisher-verification dependency with `bootstrap_verifier.py`. This is a separate step before `verify_release.py` or the managed activation installer. The bootstrap accepts only the reviewed official GitHub CLI 2.103.3 archive for Linux amd64 or arm64, using fixed archive, binary and licence hashes in trusted installer source. Unsupported systems and architectures fail closed.
+A new Linux installation can prepare its publisher-verification dependency with `bootstrap_verifier.py`. This is a separate step before `verify_release.py` or the managed activation installer. The bootstrap accepts the reviewed official GitHub CLI 2.106.1 archive for Linux amd64 or arm64 and checks the archive, binary and licence against fixed hashes in trusted installer source. Unsupported systems and architectures fail closed. A previously reviewed operation retains its original verified offline cache.
 
 The installer scripts themselves must already be trusted. A downloaded Sentinel archive cannot authenticate its own installer or choose its verifier pins. Obtain the official GitHub CLI archive using a trusted downloader; the bootstrap does not access the network or run the downloaded program.
 

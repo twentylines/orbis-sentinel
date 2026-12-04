@@ -18,18 +18,18 @@ import uuid
 from stage_release import _Parent, _rename_exclusive, DIRECTORY_FLAGS
 
 
-VERSION = "2.103.3"
+VERSION = "2.106.1"
 LICENSE_SHA256 = "6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f"
 PINS = {
-    "amd64": {"archiveBytes": 15031972,
-              "archiveSha256": "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
-              "binaryBytes": 41070752,
-              "binarySha256": "b768184570b12536be4ac1528893f6340d1c6a7b40b56ad45bca9cd0e87ad34d",
+    "amd64": {"archiveBytes": 15191210,
+              "archiveSha256": "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d",
+              "binaryBytes": 41611424,
+              "binarySha256": "d7c84653fee9e492ca7da25ba8619635e9d7b6d6d7ce3f1f0e0dea67bb61675c",
               "elfMachine": 62},
-    "arm64": {"archiveBytes": 13661485,
-              "archiveSha256": "ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63",
-              "binaryBytes": 38142112,
-              "binarySha256": "a82a52e1bbe05bcd485f8cbbd5aa67e11a76fce6bdad394a2d179e1c24cfe367",
+    "arm64": {"archiveBytes": 13813233,
+              "archiveSha256": "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024",
+              "binaryBytes": 38731936,
+              "binarySha256": "0e0c50a8a5793ae2b65bde9bf55644f90da090dac8f94846f4f260b86093d8b9",
               "elfMachine": 183},
 }
 MAX_EXPANDED_BYTES = 128 * 1024 * 1024

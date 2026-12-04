@@ -18,11 +18,25 @@ from .core_staged_publisher import ApprovedVerifier, _json
 
 CACHE = Path("/var/lib/orbis/installer/sentinel-verifiers")
 STORE = Path("/var/lib/orbis-sentinel/core-publisher-trust")
-VERSION = "2.103.3"
+VERSION = "2.106.1"
+PREVIOUS_VERSION = "2.103.3"
 LICENSE_BYTES = 1068
 LICENSE_SHA256 = "6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f"
 # Match packaging/bootstrap_verifier.py in the verified Sentinel toolkit.
 PINS = {
+    "amd64": {"archiveBytes": 15191210,
+              "archiveSha256": "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d",
+              "binaryBytes": 41611424,
+              "binarySha256": "d7c84653fee9e492ca7da25ba8619635e9d7b6d6d7ce3f1f0e0dea67bb61675c",
+              "elfMachine": 62},
+    "arm64": {"archiveBytes": 13813233,
+              "archiveSha256": "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024",
+              "binaryBytes": 38731936,
+              "binarySha256": "0e0c50a8a5793ae2b65bde9bf55644f90da090dac8f94846f4f260b86093d8b9",
+              "elfMachine": 183},
+}
+# Previously reviewed operations can reopen an exact offline trust generation.
+PREVIOUS_PINS = {
     "amd64": {"archiveBytes": 15031972,
               "archiveSha256": "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
               "binaryBytes": 41070752,
@@ -122,14 +136,15 @@ def _platform():
     return architecture[platform.machine().lower()]
 
 
-def _cache_verifier(architecture):
-    spec = PINS[architecture]
+def _cache_verifier(architecture, *, version=VERSION):
+    pins = {VERSION: PINS, PREVIOUS_VERSION: PREVIOUS_PINS}
+    spec = pins[version][architecture]
     receipt = {
-        "format": 1, "component": "github-cli", "version": VERSION, "architecture": architecture,
+        "format": 1, "component": "github-cli", "version": version, "architecture": architecture,
         "archiveSha256": spec["archiveSha256"], "binarySha256": spec["binarySha256"],
         "licenseSha256": LICENSE_SHA256,
     }
-    cache_generation = f"gh-{VERSION}-linux-{architecture}-{spec['archiveSha256'][:12]}"
+    cache_generation = f"gh-{version}-linux-{architecture}-{spec['archiveSha256'][:12]}"
     path = CACHE / cache_generation
     with _directory(CACHE, 0o700), _directory(path, 0o755) as (pinned, _):
         if set(os.listdir(pinned)) != {"gh", "LICENSE", "receipt.json"}:
@@ -162,7 +177,10 @@ def _validate_roots(body):
 def _acquire_roots(binary):
     with TemporaryDirectory(prefix="tuf-", dir=STORE) as temporary:
         work = Path(temporary)
-        gh = work / "gh"
+        # GitHub CLI reserves XDG_CACHE_HOME/gh for its TUF cache.
+        executable_dir = work / "bin"
+        executable_dir.mkdir(mode=0o700)
+        gh = executable_dir / "gh"
         gh.write_bytes(binary)
         gh.chmod(0o500)
         command = [str(gh), "attestation", "trusted-root"]
@@ -201,7 +219,7 @@ def _store_directory(publishing):
 
 
 @contextmanager
-def _store(architecture, *, publishing=False):
+def _store(*, publishing=False):
     with _store_directory(publishing) as (directory, check_directory):
         flags = FILE_FLAGS | (os.O_RDWR | os.O_CREAT if publishing else 0)
         descriptor = os.open(_LOCK, flags, 0o600, dir_fd=directory)
@@ -220,8 +238,7 @@ def _store(architecture, *, publishing=False):
                     raise _fail()
 
             check()
-            path, binary, receipt = _cache_verifier(architecture)
-            yield directory, check, path, binary, receipt
+            yield directory, check
             check()
         finally:
             os.close(descriptor)
@@ -234,7 +251,7 @@ def _record(receipt, roots):
     })
 
 
-def _load(directory, generation, executable, receipt):
+def _load(directory, generation, resolve_verifier):
     if type(generation) is not str or HASH.fullmatch(generation) is None:
         raise _fail()
     body = _read(directory, generation + ".json", RECORD_LIMIT, 0o400)
@@ -243,6 +260,7 @@ def _load(directory, generation, executable, receipt):
     value = _json(body)
     roots = base64.b64decode(value["roots"], validate=True)
     _validate_roots(roots)
+    executable, receipt = resolve_verifier(value["verifier"]["version"])
     if body != _record(receipt, roots):
         raise _fail()
     return RetainedTrust(generation, ApprovedVerifier(executable, receipt["binarySha256"], _digest(roots)), roots)
@@ -281,13 +299,14 @@ def provision_core_publisher_trust():
     """Acquire vendor TUF trust. No proof or caller input participates."""
     try:
         architecture = _platform()
-        with _store(architecture, publishing=True) as (directory, check, executable, binary, receipt):
+        with _store(publishing=True) as (directory, check):
+            executable, binary, receipt = _cache_verifier(architecture)
             roots = _acquire_roots(binary)
             if _cache_verifier(architecture) != (executable, binary, receipt):
                 raise _fail()
             check()
             generation = _publish(directory, check, _record(receipt, roots))
-            return _load(directory, generation, executable, receipt)
+            return _load(directory, generation, lambda _: (executable, receipt))
     except (AttributeError, KeyError, OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
         raise _fail() from None
 
@@ -298,7 +317,11 @@ def read_core_publisher_trust(generation):
         if type(generation) is not str or HASH.fullmatch(generation) is None:
             raise _fail()
         architecture = _platform()
-        with _store(architecture) as (directory, _, executable, _, receipt):
-            return _load(directory, generation, executable, receipt)
+        with _store() as (directory, _):
+            def resolve_verifier(version):
+                executable, _, receipt = _cache_verifier(architecture, version=version)
+                return executable, receipt
+
+            return _load(directory, generation, resolve_verifier)
     except (AttributeError, KeyError, OSError, ValueError, TypeError, RecursionError):
         raise _fail() from None
