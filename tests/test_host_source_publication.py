@@ -19,6 +19,7 @@ from orbis_sentinel import host_source_publication as publication
 from orbis_sentinel import recovery_https_install as https
 from orbis_sentinel import recovery_sessions as sessions
 from orbis_sentinel import runtime
+from orbis_sentinel import staged_host_source as staged
 
 
 OPERATION = 'a' * 64
@@ -371,12 +372,12 @@ class PublicationTests(unittest.TestCase):
         write(directory / 'approval.json', {'schema': publication.APPROVAL, 'operationId': plan['operationId'],
             'planSha256': publication.sha(plan_body), 'approvalId': 'd' * 64})
 
-    def installer_copy(self, mode, operation):
+    def installer_copy(self, mode, operation, *, core=None):
         template = self.files['scripts/install-orbis.py']
         if b'INSTALLER_SOURCE_CUSTODY' not in template:
             template += b'INSTALLER_SOURCE_CUSTODY = 1\n'
             self.files['scripts/install-orbis.py'] = template
-        _, earlier, locators = self.prepare(mode, 3 if mode == 'release' else 4, operation='b' * 64)
+        _, earlier, locators = self.prepare(mode, 3 if mode == 'release' else 4, operation='b' * 64, core=core)
         folder = self.directory(self.base / ('installer-' + operation[:12]))
         copies = self.directory(folder / 'host-copy-custody')
         proofs = {key: self.bodies[url] for key, url in locators.items()}
@@ -410,6 +411,149 @@ class PublicationTests(unittest.TestCase):
         digest = publication.sha(body)
         write(copies / f'host-copy-{digest}.json', body)
         return folder, digest, locators
+
+    def _staged_fixture(self):
+        # The active package must explicitly attest all staged runtime modules.
+        installation = publication._json((self.state / 'installed.json').read_bytes())
+        release_path = self.package / 'release.json'
+        release = publication._json(release_path.read_bytes())
+        for name in staged.RUNTIME_FILES:
+            contents = write(self.package / name, b'fixture staged module', 0o644)
+            release['files'][name] = record(contents)
+        installed_manifest = write(release_path, release, 0o644)
+        installation['files'] = {**release['files'], 'release.json': record(installed_manifest)}
+        write(self.state / 'installed.json', installation)
+        activation = publication._json((self.state / 'activation.json').read_bytes())
+        activation['candidate'] = installation
+        write(self.state / 'activation.json', activation)
+        write(self.state / f'admission-{ACTIVATION}.json', {**activation, 'phase': 'prepared'})
+
+        core = {**release_manifest(), 'runtipiCompatibility': '4.12.0'}
+        selection, copy_sha, _ = self.installer_copy('release', OPERATION, core=core)
+        bundle = self.base / 'staged.jsonl'
+        write(bundle, b'synthetic attestation fixture')
+        store = self.directory(self.base / 'root-trust')
+        trust_body = b'fixture independently authenticated Root trust'
+        generation = publication.sha(trust_body)
+        write(store / (generation + '.json'), trust_body, 0o400)
+        retained = SimpleNamespace(generation=generation, verifier=object(), trusted_roots=b'fixture roots')
+        self.start(mock.patch.object(staged.trust, 'STORE', store))
+        self.acquire_trust = self.start(mock.patch.object(staged.trust, 'provision_core_publisher_trust', return_value=retained))
+        self.read_trust = self.start(mock.patch.object(staged.trust, 'read_core_publisher_trust', return_value=retained))
+
+        def verify_publisher(**kwargs):
+            self.assertIs(kwargs['trust'], retained.verifier)
+            self.assertEqual(kwargs['trusted_roots'], retained.trusted_roots)
+            self.assertEqual(kwargs['private_work'], store)
+            self.assertEqual(kwargs['build'].commit, CORE_COMMIT)
+            self.assertEqual((kwargs['build'].run, kwargs['build'].attempt), ('42', '2'))
+            self.assertEqual(kwargs['bundles'], b'synthetic attestation fixture')
+            return {name: 'sha256:' + publication.sha(body) for name, body in kwargs['assets'].items()}
+
+        self.verify_staged = self.start(mock.patch.object(staged, 'verify_core_staged_publisher', side_effect=verify_publisher))
+        return self.operations / OPERATION, selection, copy_sha, bundle
+
+    def _stage(self):
+        directory, selection, copy_sha, bundle = self._staged_fixture()
+        result = staged.review_copy(OPERATION, selection, copy_sha, bundle, '42', '2')
+        return directory, selection, copy_sha, bundle, result
+
+    def _approve_staged(self, directory, result, schema=staged.APPROVAL):
+        write(directory / 'approval.json', {'schema': schema, 'operationId': OPERATION,
+              'planSha256': result['planSha256'], 'approvalId': 'd' * 64})
+
+    def test_staged_review_approval_publish_and_authenticated_offline_replay(self):
+        directory, selection, copy_sha, bundle, result = self._stage()
+        self.assertEqual(result['schema'], staged.PLAN)
+        self.assertEqual(staged.review_copy(OPERATION, selection, copy_sha, bundle, '42', '2'), result)
+        self.acquire_trust.assert_called_once_with()
+        with self.assertRaises(REFUSAL):
+            publication.verify_operation(OPERATION)
+        self._approve_staged(directory, result, publication.APPROVAL)
+        with self.assertRaises(REFUSAL):
+            publication.verify_operation(OPERATION)
+        self.assertFalse((directory / 'intent.json').exists())
+
+        self._approve_staged(directory, result)
+        with publication.verify_operation(OPERATION) as evidence:
+            issued = evidence.receipt_sha256
+            receipt = evidence.observation
+            self.assertEqual((receipt['schema'], receipt['policy']), (staged.RECEIPT, staged.POLICY))
+            self.assertTrue(publication.copy_bound_schema(receipt['schema']))
+            self.assertEqual(receipt['associatedCore']['digest'], IMAGE)
+            with self.assertRaises(REFUSAL):
+                evidence.require_managed_admission()
+        selection.rename(selection.with_name(selection.name + '-retired'))
+        bundle.unlink()
+        called = self.verify_staged.call_count
+        with publication.verify_operation(OPERATION) as evidence:
+            self.assertEqual(evidence.receipt_sha256, issued)
+        self.assertEqual(self.verify_staged.call_count, called + 1)
+        installed = receipt['copy']
+        live = {
+            'host': {key: installed[key] for key in ('inventorySha256', 'unitSha256', 'environmentSha256')},
+            'main': {'publicationSha256': publication.sha(publication.encoded(
+                {key: receipt['associatedCore'][key] for key in publication._CORE_REQUIRED}))},
+        }
+        binding = {'root': self.installation_root, 'context': self.context, 'current': live,
+                   'root_identity': installed['installationRoot'], 'receipt_sha256': issued}
+        with publication.read_completed_for_bootstrap_review(OPERATION, **binding) as evidence:
+            self.assertEqual(evidence.receipt_sha256, issued)
+        live['main']['publicationSha256'] = '0' * 64
+        with self.assertRaises(REFUSAL):
+            publication.read_completed_for_bootstrap_review(OPERATION, **binding)
+        self.acquire_trust.assert_called_once_with()
+        self.assertEqual(self.requests, [])
+        self.verify_staged.side_effect = ValueError('cryptographic verification refused')
+        with self.assertRaises(ValueError):
+            publication.verify_operation(OPERATION)
+
+    def test_staged_untrusted_inputs_leave_no_review_or_complete_receipt(self):
+        directory, selection, copy_sha, bundle = self._staged_fixture()
+        self.verify_staged.side_effect = ValueError('publisher refusal')
+        with self.assertRaises(ValueError):
+            staged.review_copy(OPERATION, selection, copy_sha, bundle, '42', '2')
+        self.assertFalse((directory / 'plan.json').exists())
+        self.assertFalse((directory / 'complete.json').exists())
+
+    def test_staged_installed_copy_and_bound_proof_changes_fail_before_complete(self):
+        directory, _, _, _, result = self._stage()
+        self._approve_staged(directory, result)
+        target = directory / staged.BUNDLE
+        original = target.read_bytes()
+        write(target, b'X' + original[1:])
+        called = self.verify_staged.call_count
+        with self.assertRaises(REFUSAL):
+            publication.verify_operation(OPERATION)
+        self.assertEqual(self.verify_staged.call_count, called)
+        write(target, original)
+        source = self.host / COPIED[0]
+        write(source, source.read_bytes() + b' X')
+        with self.assertRaises(REFUSAL):
+            publication.verify_operation(OPERATION)
+        self.assertFalse((directory / 'complete.json').exists())
+
+    def test_staged_plan_is_exact_and_cannot_request_issuer_or_verifier_override(self):
+        directory, selection, copy_sha, bundle, result = self._stage()
+        plan_path = directory / 'plan.json'
+        original = plan_path.read_bytes()
+        for key in ('verifier', 'trustRoots', 'issuer', 'missing-stage'):
+            plan = publication._json(original)
+            if key == 'missing-stage':
+                del plan['staged']
+            else:
+                plan['staged'][key] = 'override'
+            body = write(plan_path, plan)
+            self._approve_staged(directory, {'planSha256': publication.sha(body)})
+            with self.subTest(key=key), self.assertRaises(REFUSAL):
+                publication.verify_operation(OPERATION)
+        write(plan_path, original)
+        with self.assertRaises(REFUSAL):
+            publication.review_copy(OPERATION, selection, copy_sha)
+        output = io.StringIO()
+        with redirect_stderr(output), self.assertRaises(SystemExit):
+            runtime.main(['--review-staged-host-source', OPERATION, '--trust-roots', 'redact-this-test-input'])
+        self.assertNotIn('redact-this-test-input', output.getvalue())
 
     def test_root_review_stages_exact_copy_before_independent_official_approval(self):
         for mode, operation in (('release', OPERATION), ('modular', 'c' * 64)):

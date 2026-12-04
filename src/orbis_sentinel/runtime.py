@@ -251,10 +251,15 @@ def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     protected = any(value == '--bootstrap' or value.startswith('--bootstrap=') for value in arguments)
 
+    staged_review = any(value == '--review-staged-host-source' or value.startswith('--review-staged-host-source=')
+                        for value in arguments)
+
     class Arguments(argparse.ArgumentParser):
         def error(self, message):
             if protected:
                 message = 'Invalid bootstrap arguments. Use the hidden prompt to acknowledge a saved key.'
+            elif staged_review:
+                message = 'Invalid staged Host source review arguments.'
             super().error(message)
 
     parser = Arguments(description="Orbis Sentinel local status service", allow_abbrev=False)
@@ -264,6 +269,7 @@ def main(argv=None):
     source.add_argument("--recovery-profile", help="use a protected supervisor-enrolled recovery configuration")
     source.add_argument("--verify-host-source", metavar="OPERATION_ID", help="verify a protected Host source publication operation")
     source.add_argument("--review-host-source", metavar="OPERATION_ID", help="stage an exact Host source publication plan for approval")
+    source.add_argument("--review-staged-host-source", metavar="OPERATION_ID")
     source.add_argument("--review-recovery-worker", metavar="PUBLISHER_OPERATION_ID")
     source.add_argument("--apply-recovery-worker", metavar="PUBLISHER_OPERATION_ID")
     source.add_argument("--review-recovery-listener", metavar="PUBLISHER_OPERATION_ID")
@@ -329,6 +335,9 @@ def main(argv=None):
     parser.add_argument("--save-key-to", metavar="ABSOLUTE_FILE", help="create a private file in an existing Root-only directory")
     parser.add_argument("--installer-selection", metavar="DIRECTORY", help="protected installer selection")
     parser.add_argument("--host-copy-sha256", metavar="SHA256", help="exact installed-copy receipt")
+    parser.add_argument("--staged-publisher-bundle", metavar="PROTECTED_FILE")
+    parser.add_argument("--staged-publisher-run", metavar="RUN_ID")
+    parser.add_argument("--staged-publisher-attempt", metavar="ATTEMPT")
     parser.add_argument("--disk-path", action="append", dest="paths", help="filesystem to monitor (repeatable)")
     parser.add_argument("--observer-socket", help="enrolled read-only host progress socket")
     parser.add_argument('--upgrade-observer-socket', help='enrolled independent read-only update progress socket')
@@ -345,6 +354,17 @@ def main(argv=None):
     other_modes = (*bootstrap_args, args.paths, args.observer_socket, args.upgrade_observer_socket)
     unrelated = (*other_modes, args.installer_selection, args.host_copy_sha256)
     https_inputs = (args.https_review_sha256, args.https_approval_sha256)
+    staged_inputs = (args.staged_publisher_bundle, args.staged_publisher_run, args.staged_publisher_attempt)
+    if args.review_staged_host_source is not None:
+        if (any(value is not None for value in (*other_modes, *worker_inputs, *listener_inputs,
+                                                 *listener_origin, *https_inputs))
+                or any(value is None for value in (*staged_inputs, args.installer_selection, args.host_copy_sha256))):
+            parser.error('Staged Host source review requires only the exact staged and installer inputs.')
+        from .staged_host_source import review as review_staged_host_source
+        return review_staged_host_source(
+            args.review_staged_host_source, args.installer_selection, args.host_copy_sha256, *staged_inputs)
+    if any(value is not None for value in staged_inputs):
+        parser.error('Staged publisher inputs require an explicit staged Host source review.')
     if args.migrate_recovery_credential_layout or args.adopt_recovery_runtime:
         if any(value is not None for value in (*unrelated,*worker_inputs,*listener_inputs,*listener_origin,*https_inputs)):
             parser.error('Recovery credential migration uses its fixed protected installation inputs.')

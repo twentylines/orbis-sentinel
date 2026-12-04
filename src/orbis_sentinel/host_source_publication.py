@@ -676,12 +676,16 @@ def _plan(pins, operation):
     directory = OPERATIONS / operation
     body = pins.file(directory / 'plan.json', 32768, 0o600)
     plan = _json(body)
-    _check_plan(plan, operation)
+    from . import staged_host_source as staged
+
+    staged_request = type(plan) is dict and plan.get('schema') == staged.PLAN
+    (staged.check_plan if staged_request else _check_plan)(plan, operation)
     approval_body = pins.file(directory / 'approval.json', 4096, 0o600)
     approval = _json(approval_body)
     _exact(approval, ('schema', 'operationId', 'planSha256', 'approvalId'))
     _hash(approval['approvalId'])
-    if approval['schema'] != APPROVAL or approval['operationId'] != operation or approval['planSha256'] != sha(body):
+    approval_schema = staged.APPROVAL if staged_request else APPROVAL
+    if approval['schema'] != approval_schema or approval['operationId'] != operation or approval['planSha256'] != sha(body):
         fail()
     return directory, plan, sha(body), sha(approval_body)
 
@@ -827,7 +831,9 @@ def _check_custody(plan, bodies, copied, proofs, files):
 
 
 def _retained_custody(pins, directory, plan, copied, proofs, files):
-    if plan['schema'] == PLAN_CUSTODY:
+    from .staged_host_source import PLAN as staged_plan
+
+    if plan['schema'] in (PLAN_CUSTODY, staged_plan):
         bodies = {name: pins.file(directory / name, limit, 0o600) for name, limit in _CUSTODY_FILES.items()}
         _check_custody(plan, bodies, copied, proofs, files)
 
@@ -1031,30 +1037,44 @@ def review_copy(operation, selection_directory, copy_sha256):
         _activation_lock(pins)
         _producer(pins)
         plan, bodies, _ = _selected_copy(pins, operation, selection_directory, copy_sha256)
-        state_fd = pins.directory(STATE, 0o700)
-        try:
-            os.mkdir(OPERATIONS.name, 0o700, dir_fd=state_fd)
-            os.fsync(state_fd)
-        except FileExistsError:
-            pass
-        base = pins.directory(OPERATIONS, 0o700)
-        try:
-            os.mkdir(operation, 0o700, dir_fd=base)
-            os.fsync(base)
-        except FileExistsError:
-            pass
-        fd = _locked_operation(pins, operation, fcntl.LOCK_EX)
-        directory = OPERATIONS / operation
-        body = encoded(plan)
-        if _exists(fd, 'plan.json'):
-            if pins.file(directory / 'plan.json', 32768, 0o600) != body:
-                fail()
-        elif any(_exists(fd, name) for name in ('approval.json', 'intent.json', 'complete.json', 'receipt.json')):
+        fd, directory = _review_operation(pins, operation)
+        return _commit_review(pins, fd, directory, plan, bodies)
+
+
+def _review_operation(pins, operation):
+    state_fd = pins.directory(STATE, 0o700)
+    try:
+        os.mkdir(OPERATIONS.name, 0o700, dir_fd=state_fd)
+        os.fsync(state_fd)
+    except FileExistsError:
+        pass
+    base = pins.directory(OPERATIONS, 0o700)
+    try:
+        os.mkdir(operation, 0o700, dir_fd=base)
+        os.fsync(base)
+    except FileExistsError:
+        pass
+    fd = _locked_operation(pins, operation, fcntl.LOCK_EX)
+    return fd, OPERATIONS / operation
+
+
+def _commit_review(pins, fd, directory, plan, bodies):
+    from . import staged_host_source as staged
+
+    if plan['schema'] != staged.PLAN and any(
+            name == staged.BUNDLE or name.startswith('.' + staged.BUNDLE + '.')
+            for name in os.listdir(fd)):
+        fail()
+    body = encoded(plan)
+    if _exists(fd, 'plan.json'):
+        if pins.file(directory / 'plan.json', 32768, 0o600) != body:
             fail()
-        for name, proof in bodies.items():
-            _write_exact(pins, directory, name, proof)
-        _write_exact(pins, directory, 'plan.json', body)
-        return {'schema': PLAN_CUSTODY, 'operationId': operation, 'planSha256': sha(body), 'phase': 'review-required'}
+    elif any(_exists(fd, name) for name in ('approval.json', 'intent.json', 'complete.json', 'receipt.json')):
+        fail()
+    for name, proof in bodies.items():
+        _write_exact(pins, directory, name, proof)
+    _write_exact(pins, directory, 'plan.json', body)
+    return {'schema': plan['schema'], 'operationId': plan['operationId'], 'planSha256': sha(body), 'phase': 'review-required'}
 
 
 def verify_operation(operation):
@@ -1067,8 +1087,12 @@ def verify_operation(operation):
         operation_fd = _locked_operation(pins, operation, fcntl.LOCK_EX)
         producer = _producer(pins)
         directory, plan, plan_sha, approval_sha = _plan(pins, operation)
+        from . import staged_host_source as staged
+
         if _exists(operation_fd, 'complete.json'):
             evidence = _read(pins, directory, plan, plan_sha, approval_sha)
+        elif plan['schema'] == staged.PLAN:
+            evidence = staged.publish(pins, directory, plan, plan_sha, approval_sha, producer)
         else:
             copied = _installed_copy(pins, plan)
             intent = _intent(operation, plan_sha, approval_sha, producer, copied)
@@ -1095,6 +1119,10 @@ def verify_operation(operation):
 
 
 def _read(pins, directory, plan, plan_sha, approval_sha):
+    from . import staged_host_source as staged
+
+    if plan['schema'] == staged.PLAN:
+        return staged.read(pins, directory, plan, plan_sha, approval_sha)
     complete = _json(pins.file(directory / 'complete.json', 4096, 0o600))
     body = pins.file(directory / 'receipt.json', MAX_FILE, 0o600)
     receipt = _json(body)
@@ -1129,6 +1157,12 @@ def _read(pins, directory, plan, plan_sha, approval_sha):
         fail()
     pins.verify()
     return PublishedSourceEvidence(_KEY, pins, receipt, result)
+
+
+def copy_bound_schema(schema):
+    from .staged_host_source import RECEIPT as staged_receipt
+
+    return schema in (SCHEMA_CUSTODY, staged_receipt)
 
 
 def _check_floor_publication(evidence, root, context, current, *, root_identity=None):
@@ -1196,7 +1230,7 @@ def read_completed_for_bootstrap_review(operation, *, root, context, current, ro
     _hash(receipt_sha256)
 
     def bind(_, evidence):
-        if evidence.receipt_sha256 != receipt_sha256 or evidence.observation['schema'] != SCHEMA_CUSTODY:
+        if evidence.receipt_sha256 != receipt_sha256 or not copy_bound_schema(evidence.observation['schema']):
             fail()
         _check_floor_publication(evidence, root, context, current, root_identity=root_identity)
 

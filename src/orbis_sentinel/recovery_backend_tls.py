@@ -172,7 +172,7 @@ def retained_origin(namespace, admission, product, source, operation, receipt_sh
         def exact_copy(_plan, evidence):
             observed = evidence.observation
             if (evidence.receipt_sha256 != source['publication']['receiptSha256']
-                    or observed.get('schema') != publisher.SCHEMA_CUSTODY
+                    or not publisher.copy_bound_schema(observed.get('schema'))
                     or observed.get('copyCustodySha256') != review['custody']['hostCopySha256']):
                 fail()
 

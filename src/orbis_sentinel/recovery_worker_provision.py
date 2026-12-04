@@ -231,7 +231,7 @@ class WorkerProvision:
             fail()
 
         def match(_, evidence):
-            if evidence.receipt_sha256 != receipt_sha or evidence.observation['schema'] != publisher.SCHEMA_CUSTODY:
+            if evidence.receipt_sha256 != receipt_sha or not publisher.copy_bound_schema(evidence.observation['schema']):
                 fail()
 
         with ExitStack() as resources:
