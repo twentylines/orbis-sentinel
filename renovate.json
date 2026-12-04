@@ -1,0 +1,72 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "enabledManagers": [
+    "github-actions",
+    "custom.regex"
+  ],
+  "automerge": false,
+  "dependencyDashboard": {
+    "enabled": false
+  },
+  "configMigration": false,
+  "prConcurrentLimit": 4,
+  "prHourlyLimit": 2,
+  "minimumReleaseAge": "3 days",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "automerge": false,
+    "labels": [
+      "dependencies",
+      "security"
+    ],
+    "prPriority": 100
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^packaging\\/bootstrap_verifier\\.py$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)VERSION = \"(?<currentValue>[^\"\\r\\n]+)\""
+      ],
+      "depNameTemplate": "cli/cli",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchPackageNames": [
+        "cli/cli"
+      ],
+      "addLabels": [
+        "release-custody"
+      ],
+      "prPriority": 15
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "pin",
+        "pinDigest",
+        "digest"
+      ],
+      "minimumReleaseAge": null
+    },
+    {
+      "matchUpdateTypes": [
+        "major",
+        "replacement"
+      ],
+      "enabled": false
+    }
+  ]
+}
