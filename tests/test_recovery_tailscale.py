@@ -123,6 +123,23 @@ class TailnetPolicyTests(TestCase):
         with self.assertRaises(ValueError):
             self.verify(value)
 
+    def test_named_app_service_on_the_recovery_port_stays_separate(self):
+        value = policy()
+        app = {'src': ['autogroup:member'], 'dst': ['svc:orbis-test-app'], 'ip': [f'tcp:{PORT}']}
+        value['grants'].append(app)
+        self.verify(value)
+
+        # An administrator grant to only the Service cannot qualify the node.
+        without_recovery_grant = {**value, 'grants': [{**app, 'src': sorted(ADMINS)}]}
+        with self.assertRaises(ValueError):
+            self.verify(without_recovery_grant)
+
+        for target in (TAG, IPV4, 'svc:*', 'svc:orbis-test-app.', 'unresolved'):
+            with self.subTest(target=target):
+                mixed = {**value, 'grants': [value['grants'][0], {**app, 'dst': [*app['dst'], target]}]}
+                with self.assertRaises(ValueError):
+                    self.verify(mixed)
+
     def test_takes_literal_shortlist_and_rejects_dynamic_broad_sources(self):
         for source in ('autogroup:admin', '*', 'tag:another', 'group:unresolved', 'user:*@example.test'):
             with self.subTest(source=source):

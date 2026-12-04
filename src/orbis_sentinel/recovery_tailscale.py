@@ -30,6 +30,7 @@ LOCAL_API = 'local-tailscaled.sock'
 POLICY_API = 'api.tailscale.com'
 TCP_NETS = (ip_network('100.64.0.0/10'), ip_network('fd7a:115c:a1e0::/48'))
 TAG = re.compile(r'tag:[a-zA-Z][a-zA-Z0-9-]{0,62}\Z')
+SERVICE = re.compile(r'svc:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
 LOGIN = re.compile(r'[a-zA-Z0-9_+.%-]+@[a-zA-Z0-9][a-zA-Z0-9.-]*\Z')
 TAILNET = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._+-]{0,252}\Z')
 NODE_ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
@@ -193,7 +194,10 @@ def verify_policy(policy, *, addresses, tag, port, administrators):
                     continue
                 if not any(_grant_tcp_hits(spec, port) for spec in _strings(rule.get('ip'))):
                     continue
-                destinations = _strings(rule.get('dst'))
+                # Exact Service names select their TailVIPs in grants. A
+                # dedicated recovery node serves only its own node addresses.
+                destinations = (target for target in _strings(rule.get('dst'))
+                                if not _matches(SERVICE, target) or target in hosts)
             else:
                 destinations = _acl_destinations(rule, port)
             if any(_destination_hits(target, addresses, tag, hosts) for target in destinations):
