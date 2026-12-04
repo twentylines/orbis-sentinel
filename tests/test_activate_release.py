@@ -207,6 +207,27 @@ class ActivationTests(unittest.TestCase):
         self.assertNotIn('retainedRollback', result)
         self.assertEqual(list(self.state.glob('retention-*')), [])
 
+    def test_complete_secondary_runtime_can_roll_back_and_activate_again(self):
+        self.run_activation()
+        old_receipt = (self.state / 'installed.json').read_bytes()
+        release = fixtures.release
+        for name in release.RECOVERY_SECONDARY_MEMBERS | release.RECOVERY_TAILSCALE_MEMBERS | release.RECOVERY_BACKEND_MEMBERS:
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text('# fixture member\n')
+        (self.source / stage.RUNTIME_FILE).write_text(''.join(
+            f'OPTION = {name!r}\n' for name in sorted(release.RECOVERY_SECONDARY_COMMANDS)))
+        candidate = self.build('0.1.0-dev.11')
+        self.fail_health_version = candidate['version']
+        with self.assertRaises(activate.ActivationError):
+            self.run_activation(candidate)
+        self.assertEqual(self.journal()['phase'], 'rolled-back')
+        self.assertEqual((self.state / 'installed.json').read_bytes(), old_receipt)
+        self.fail_health_version = None
+        self.assertTrue(self.run_activation(candidate)['reused'])
+        self.assertEqual(self.journal()['phase'], 'complete')
+
     def test_retained_return_restores_exact_runtime_and_writes_a_real_new_admission(self):
         ticket = self.retained_update()
         original = self.journal()

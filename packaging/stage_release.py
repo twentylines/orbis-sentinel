@@ -249,6 +249,19 @@ def _pairs(entries):
     return result
 
 
+RUNTIME_FILE = "src/orbis_sentinel/runtime.py"
+MAX_RUNTIME_BYTES = 256 * 1024
+
+
+def _runtime_commands(data):
+    if len(data) > MAX_RUNTIME_BYTES:
+        raise StageError("Runtime declaration exceeds its size bound")
+    known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND}
+             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS | RECOVERY_SECONDARY_COMMANDS)
+    return frozenset(node.value for node in ast.walk(ast.parse(data))
+                     if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in known)
+
+
 def _scan(snapshot, sink=None):
     snapshot.seek(0)
     files, directories, seen = {}, set(), set()
@@ -288,14 +301,8 @@ def _scan(snapshot, sink=None):
                     if len(data) > 64 * 1024:
                         raise StageError("Version declaration exceeds its size bound")
                     initializer = data
-                if name == "src/orbis_sentinel/runtime.py":
-                    if len(data) > 262144:
-                        raise StageError("Runtime declaration exceeds its size bound")
-                    known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND}
-                             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS | RECOVERY_SECONDARY_COMMANDS)
-                    runtime_commands = frozenset(node.value for node in ast.walk(ast.parse(data))
-                                                 if isinstance(node,ast.Constant) and isinstance(node.value,str)
-                                                 and node.value in known)
+                if name == RUNTIME_FILE:
+                    runtime_commands = _runtime_commands(data)
                 if sink:
                     sink(name, data, entry.mode)
             tail = 0

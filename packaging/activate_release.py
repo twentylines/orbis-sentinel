@@ -28,8 +28,8 @@ import uuid
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
 
-from stage_release import (_Parent, _manifest, _pairs, _rename_exclusive, _verify_tree,
-                           DIRECTORY_FLAGS, MAX_MANIFEST_BYTES, SHA256, VERSION)
+from stage_release import (_Parent, _manifest, _pairs, _rename_exclusive, _runtime_commands, _verify_tree,
+                           DIRECTORY_FLAGS, MAX_MANIFEST_BYTES, MAX_RUNTIME_BYTES, RUNTIME_FILE, SHA256, VERSION)
 from verify_release import COMMIT, verify_release
 
 
@@ -215,7 +215,14 @@ def _inventory(directory, version):
             raise ActivationError('Sentinel release manifest is invalid')
         inventory = {**value['files'], 'release.json': {
             'bytes': len(manifest), 'sha256': hashlib.sha256(manifest).hexdigest()}}
-        _manifest(inventory, value, _read(initializer, '__init__.py', 0o644), version)
+        commands = frozenset()
+        if RUNTIME_FILE in inventory:
+            runtime = _read(initializer, 'runtime.py', 0o644, MAX_RUNTIME_BYTES)
+            if runtime is None or inventory[RUNTIME_FILE] != {
+                    'bytes': len(runtime), 'sha256': hashlib.sha256(runtime).hexdigest()}:
+                raise ActivationError('Sentinel runtime declaration differs from the installed inventory')
+            commands = _runtime_commands(runtime)
+        _manifest(inventory, value, _read(initializer, '__init__.py', 0o644), version, runtime_https=commands)
         _verify_tree(parent.fd, inventory, root_mode=0o755)
         parent.assert_current()
         return inventory
