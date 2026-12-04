@@ -1,6 +1,8 @@
 """Exact retained HTTPS certificate preparation, selection and rotation."""
 
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import asdict
+import fcntl
 import importlib.util
 import io
 import os
@@ -959,6 +961,184 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(set((self.state / 'operations').iterdir()), stages)
         self.assertEqual(self.system.events, ['configure', 'start', 'enable'])
         self.assertEqual(self.writer.export_ca(result['operationId'])['origin'], self.profile['origin'])
+
+    def local_predecessor(self, *, renewed=False, origin=edge.LOCAL_ORIGIN):
+        installed = self.writer.activate_local(*self.local_inputs())
+        generation = installed['operationId']
+        operation = self.state / 'operations' / generation
+        request = decode((operation / 'request.json').read_bytes())
+        facts = decode((operation / 'complete.json').read_bytes())
+        anchor = {'generation': generation, 'receiptSha256': installed['receiptSha256'],
+                  'profileSha256': facts['profileSha256'], 'certificateSha256': facts['certificateSha256']}
+        marker = {'operationId': OTHER, 'installationId': request['installationId']}
+        folder = self.state / install.ATTACHMENTS / OTHER
+        folder.mkdir(mode=0o700, parents=True)
+        folder.parent.chmod(0o700)
+        self.write(folder / 'public.json', encoded(anchor))
+        self.write(folder / 'edge.json', encoded({'origin': origin}))
+        self.write(self.state / install.ATTACHMENT, encoded(marker))
+        reference = anchor
+        if renewed:
+            reference = self.stage_predecessor_renewal(request, anchor)
+            self.renewed_attachment = self.start(mock.patch.object(install, '_validate_attached_selection',
+                                                                   return_value=True))
+
+        self.probe = self.start(mock.patch.object(install, '_wire_fingerprint',
+                                                  return_value=reference['certificateSha256']))
+        self.plan = {'main': {'id': '3' * 64}, 'workerReceiptSha256': '4' * 64, 'markerSha256': '8' * 64}
+        self.intent = {'pairSha256': '9' * 64}
+        self.listener_check = mock.Mock()
+        self.start(mock.patch.object(install, '_held_private_listener',
+                                      return_value=nullcontext((self.plan, self.intent, self.listener_check))))
+        self.attachment = self.start(mock.patch.object(install, 'EdgeAttachment')).return_value
+        self.attachment.value.return_value = marker
+        self.attachment.observe.return_value = {'socket': {'address': edge.LOCAL_BIND, 'port': 9443}}
+        self.worker = self.start(mock.patch.object(listener, '_observe_root_listener',
+                                                   return_value=({'pid': 125}, {'port': 9444})))
+        self.start(mock.patch.object(install.publisher, '_root'))
+        self.start(mock.patch.object(install.EdgeInstall, '_package', side_effect=self.writer._package))
+        self.observed.local_daemon.reset_mock()
+        return anchor, reference
+
+    def stage_predecessor_renewal(self, old, anchor):
+        previous = {key: anchor[key] for key in ('generation', 'receiptSha256')}
+        day = int(time.time() // 86400)
+        operation = install._local_operation(old['provisioning'], previous, day)
+        request = {**old, 'operationId': operation, 'previous': previous, 'renewalDay': day}
+        folder = self.state / 'operations' / operation
+        folder.mkdir(mode=0o700)
+        generation = self.state / 'generations' / operation
+        generation.mkdir(mode=0o700)
+        body = encoded(request)
+        review = encoded({'schema': install.REVIEW, 'requestSha256': digest(body), 'package': self.package['binding']})
+        approval = encoded({'schema': install.APPROVAL, 'operationId': operation,
+                            'installationId': request['installationId'], 'reviewSha256': digest(review),
+                            'approvalId': '6' * 64})
+        intent = install._binding(request, (review, approval))
+        ssl_command = install._ssl
+
+        def extend_leaf(*args, **kwargs):
+            if '-days' in args:
+                field = args.index('-days') + 1
+                args = (*args[:field], '91', *args[field + 1:])
+            return ssl_command(*args, **kwargs)
+
+        with (PrivateDirectory(self.state) as root, PrivateDirectory(generation) as candidate,
+              mock.patch.object(install, '_ssl', side_effect=extend_leaf)):
+            prior = (old['operationId'], old, decode((self.state / 'generations' / old['operationId']
+                                                      / 'facts.json').read_bytes()))
+            facts = self.writer._generate(root, candidate, request, {}, prior)
+        receipt = encoded(install._result(intent, request, facts))
+        for name, data in (('request.json', body), ('review.json', review), ('approval.json', approval),
+                           ('intent.json', encoded(intent)), ('complete.json', receipt),
+                           ('credential-generation.json', encoded(facts))):
+            self.write(folder / name, data)
+        (self.state / 'active').unlink()
+        (self.state / 'active').symlink_to('generations/' + operation)
+        return {**anchor, 'generation': operation, 'receiptSha256': digest(receipt),
+                'certificateSha256': facts['certificateSha256']}
+
+    def predecessor_snapshot(self):
+        return {str(path.relative_to(self.state)): (path.lstat().st_mode,
+                str(path.readlink()) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
+                for path in self.state.rglob('*')}
+
+    def test_inspects_original_local_tls_and_worker_without_writing_or_preparing(self):
+        anchor, _ = self.local_predecessor()
+        before = self.predecessor_snapshot()
+        events = list(self.system.events)
+        proof = asdict(self.writer.inspect_local_predecessor())
+        self.assertEqual(proof['anchor_generation'], anchor['generation'])
+        self.assertEqual(proof['active_generation'], anchor['generation'])
+        self.assertEqual(proof['active_receipt_sha256'], anchor['receiptSha256'])
+        self.assertEqual(proof['certificate_sha256'], anchor['certificateSha256'])
+        self.assertEqual(proof['main_sha256'], digest(encoded(self.plan['main'])))
+        self.assertEqual(proof['setup_sha256'], self.plan['markerSha256'])
+        self.assertEqual(proof['primary_pair_sha256'], self.intent['pairSha256'])
+        self.assertTrue(all(install.hash_value(value) for value in proof.values()))
+        self.probe.assert_called_once()
+        self.observed.local_daemon.assert_not_called()
+        self.assertEqual(self.system.events, events)
+        self.assertEqual(self.predecessor_snapshot(), before)
+
+    def test_inspects_renewed_local_binding_and_retains_original_anchor(self):
+        anchor, selected = self.local_predecessor(renewed=True)
+        (self.state / install.LOCAL_RENEWAL).mkdir(mode=0o700)
+        before = self.predecessor_snapshot()
+        proof = self.writer.inspect_local_predecessor()
+        self.renewed_attachment.assert_called_once()
+        self.assertEqual(self.renewed_attachment.call_args.args[3], {anchor['generation'], selected['generation']})
+        self.assertEqual(proof.anchor_generation, anchor['generation'])
+        self.assertEqual(proof.anchor_receipt_sha256, anchor['receiptSha256'])
+        self.assertEqual(proof.active_generation, selected['generation'])
+        self.assertEqual(proof.active_receipt_sha256, selected['receiptSha256'])
+        self.assertEqual(proof.certificate_sha256, selected['certificateSha256'])
+        self.assertEqual(proof.setup_sha256, self.plan['markerSha256'])
+        self.assertEqual(proof.primary_pair_sha256, self.intent['pairSha256'])
+        self.assertEqual(self.predecessor_snapshot(), before)
+
+    def test_secondary_broker_can_read_original_custody_without_opening_local_tls(self):
+        anchor, _ = self.local_predecessor()
+        before = self.predecessor_snapshot()
+        self.probe.side_effect = AssertionError('The Unix broker must not make a TCP connection')
+        proof = self.writer.inspect_local_startup_owner()
+        self.assertEqual(proof.anchor_receipt_sha256, anchor['receiptSha256'])
+        self.assertEqual(proof.primary_pair_sha256, self.intent['pairSha256'])
+        self.probe.assert_not_called()
+        self.assertEqual(self.predecessor_snapshot(), before)
+
+    def test_predecessor_refuses_pending_and_locked_writer_without_modification(self):
+        self.local_predecessor()
+        journal = self.state / install.LOCAL_RENEWAL
+        journal.mkdir(mode=0o700)
+        with PrivateDirectory(journal) as writer:
+            fcntl.flock(writer.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                self.writer.inspect_local_predecessor()
+        for relative in ('writer-fence.json', '.writer-fence.json.pending', '.active.pending',
+                         '.' + install.ATTACHMENT + '.pending', '.' + install.RUNTIME_ADOPTION + '.pending',
+                         install.LOCAL_RENEWAL + '/candidate.json'):
+            with self.subTest(relative=relative):
+                staged = self.state / relative
+                self.write(staged, b'preserved evidence')
+                before = self.predecessor_snapshot()
+                with self.assertRaises(ValueError):
+                    self.writer.inspect_local_predecessor()
+                self.assertEqual(self.predecessor_snapshot(), before)
+                staged.unlink()
+        self.probe.assert_not_called()
+
+    def test_predecessor_refuses_changed_worker_or_certificate_or_listener_receipt(self):
+        self.local_predecessor()
+        before = self.predecessor_snapshot()
+        self.worker.side_effect = [({'pid': 125}, {}), ({'pid': 126}, {})]
+        with self.assertRaises(ValueError):
+            self.writer.inspect_local_predecessor()
+        self.worker.side_effect = None
+        with mock.patch.object(self.probe, 'return_value', '5' * 64), self.assertRaises(ValueError):
+            self.writer.inspect_local_predecessor()
+        self.listener_check.side_effect = ValueError('Fixture listener evidence changed')
+        with self.assertRaises(ValueError):
+            self.writer.inspect_local_predecessor()
+        self.assertEqual(self.predecessor_snapshot(), before)
+
+    def test_predecessor_refuses_crossed_original_approval_anchor(self):
+        anchor, _ = self.local_predecessor()
+        reference = self.state / install.ATTACHMENTS / OTHER / 'public.json'
+        self.write(reference, encoded({**anchor, 'receiptSha256': '6' * 64}))
+        before = self.predecessor_snapshot()
+        with self.assertRaises(ValueError):
+            self.writer.inspect_local_predecessor()
+        self.probe.assert_not_called()
+        self.assertEqual(self.predecessor_snapshot(), before)
+
+    def test_predecessor_refuses_different_primary_origin(self):
+        self.local_predecessor(origin='https://sentinel.example.ts.net:9443')
+        before = self.predecessor_snapshot()
+        with self.assertRaises(ValueError):
+            self.writer.inspect_local_predecessor()
+        self.probe.assert_not_called()
+        self.assertEqual(self.predecessor_snapshot(), before)
 
     def test_local_scope_refuses_any_other_listener_and_crossed_selected_copy(self):
         args = self.local_inputs()

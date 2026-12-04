@@ -23,6 +23,7 @@ from .recovery_gateway import API, ASSETS, BASE, CSP, LOCAL_EDGE_PUBLICATION, _A
 PROFILE = 'orbis.sentinel-recovery-https-edge.v1'
 FD_NAME = 'recovery-https'
 PRINCIPAL = 'orbis-sentinel-https'
+SECONDARY_PRINCIPAL = 'orbis-sentinel-secondary-https'
 BACKEND_NAME = 'sentinel-loopback.invalid'
 TRUST_FILES = ('edge-profile', 'edge-chain', 'edge-key')
 BACKEND_FILES = ('backend-profile','backend-ca','backend-client','backend-client-key')
@@ -32,6 +33,8 @@ SUCCESSOR_PAIR_SCHEMA = 'orbis.sentinel-recovery-backend-edge.v2'
 JSON = 'application/json; charset=utf-8'
 HTML = 'text/html; charset=utf-8'
 COOKIE_NAMES = tuple('__Host-orbis-sentinel-' + name for name in ('binding', 'session', 'csrf'))
+SECONDARY_COOKIE_PREFIX = '__Host-orbis-secondary-recovery-'
+SECONDARY_COOKIE_NAMES = tuple(SECONDARY_COOKIE_PREFIX + name for name in ('binding', 'session', 'csrf'))
 MAX_HEADER = 16384
 MAX_REQUEST = 32768
 MAX_RESPONSE = 65536
@@ -56,6 +59,13 @@ ROUTES = {
     **{('GET', ASSETS + name): content for name, content in _ASSETS.items()},
     **{('GET', API + '/' + name): JSON for name in ('options', 'session', 'status', 'progress', 'handoff-status')},
     **{('POST', API + '/' + name): JSON for name in ('challenge', 'login', 'logout', 'active', READINESS, APPROVAL, RETURN)},
+}
+SECONDARY_ROUTES = {
+    ('GET', BASE): HTML,
+    ('GET', BASE + '/'): HTML,
+    **{('GET', ASSETS + name): content for name, content in _ASSETS.items()},
+    **{('GET', API + '/' + name): JSON for name in ('options', 'session', 'status', 'progress')},
+    **{('POST', API + '/' + name): JSON for name in ('challenge', 'login', 'logout', 'active')},
 }
 REPLIES = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found',
            405: 'Method Not Allowed', 429: 'Too Many Requests', 503: 'Service Unavailable'}
@@ -159,24 +169,24 @@ def _body(connection, first, length, expires, limit):
     return bytes(body)
 
 
-def _request_cookie(raw):
+def _request_cookie(raw, names=COOKIE_NAMES):
     selected = {}
     for item in raw.split(';'):
         name, separator, token = item.strip().partition('=')
-        if name in COOKIE_NAMES:
+        if name in names:
             if not separator or name in selected or not TOKEN.fullmatch(token):
                 fail()
             selected[name] = token
     return '; '.join(f'{name}={value}' for name, value in selected.items())
 
 
-def _request(connection, config, expires):
+def _request(connection, config, expires, *, routes=ROUTES, cookie_names=COOKIE_NAMES, return_probe=True):
     line, rows, first = _head(connection, expires, MAX_REQUEST)
     match = REQUEST_LINE.fullmatch(line)
     if match is None:
         fail()
     method, target = (item.decode('ascii') for item in match.groups())
-    if (method, target) not in ROUTES:
+    if (method, target) not in routes:
         raise LookupError()
     headers, _ = _headers(rows)
     origin = config['origin']
@@ -199,7 +209,7 @@ def _request(connection, config, expires):
     body = _body(connection, first, length, expires, MAX_REQUEST)
     if method == 'POST' and not body:
         fail()
-    cookie = _request_cookie(headers.get('cookie', ''))
+    cookie = _request_cookie(headers.get('cookie', ''), cookie_names)
     if cookie:
         safe['Cookie'] = cookie
     if 'x-orbis-sentinel-csrf' in headers:
@@ -209,14 +219,14 @@ def _request(connection, config, expires):
         safe['X-Orbis-Sentinel-Csrf'] = csrf
     if 'x-orbis-sentinel-return-probe' in headers:
         probe = headers['x-orbis-sentinel-return-probe']
-        if (cookie or 'x-orbis-sentinel-csrf' in headers or not re.fullmatch(r'[a-f0-9]{2,1024}', probe)
+        if (not return_probe or cookie or 'x-orbis-sentinel-csrf' in headers or not re.fullmatch(r'[a-f0-9]{2,1024}', probe)
                 or len(probe) % 2):
             fail()
         safe['X-Orbis-Sentinel-Return-Probe'] = probe
     return method, target, safe, body
 
 
-def _response_cookies(values):
+def _response_cookies(values, names=COOKIE_NAMES):
     seen = set()
     allowed = {'path', 'samesite', 'max-age', 'secure', 'httponly'}
     for value in values:
@@ -225,8 +235,8 @@ def _response_cookies(values):
         if len(cookie) != 1:
             fail()
         item = next(iter(cookie.values()))
-        if (item.key not in COOKIE_NAMES or item.key in seen or item['path'] != '/' or item['samesite'] != 'Strict'
-                or not item['secure'] or bool(item['httponly']) != (item.key != COOKIE_NAMES[2])
+        if (item.key not in names or item.key in seen or item['path'] != '/' or item['samesite'] != 'Strict'
+                or not item['secure'] or bool(item['httponly']) != (item.key != names[2])
                 or any(item[attribute] for attribute in set(item) - allowed)):
             fail()
         if item.value:
@@ -376,7 +386,7 @@ def _pending_backend(directory, profile_files, resources, config):
     return PendingBackendTLS(packet,credentials,config,profile_files[0][1],profile_files[1][1],check)
 
 
-def _upstream(config, backend, method, target, headers, request):
+def _upstream(config, backend, method, target, headers, request, *, routes=ROUTES, cookie_names=COOKIE_NAMES):
     pending = type(backend) is PendingBackendTLS
     if backend is None:
         return UNAVAILABLE
@@ -390,7 +400,7 @@ def _upstream(config, backend, method, target, headers, request):
     # An authenticated return runs the full Host qualification. Other routes
     # keep their short timeout, and the Gateway serializes return dispatch.
     returning = (target == API + '/' + RETURN and 'X-Orbis-Sentinel-Csrf' in headers
-                 and any(cookie.startswith(COOKIE_NAMES[1] + '=')
+                 and any(cookie.startswith(cookie_names[1] + '=')
                          for cookie in headers.get('Cookie', '').split('; ')))
     expires = time.monotonic() + (48 if returning else 6)
     with ExitStack() as resources:
@@ -412,12 +422,12 @@ def _upstream(config, backend, method, target, headers, request):
                                                                'upgrade', 'refresh', 'trailer'))):
             fail()
         status = int(match[1])
-        expected = ROUTES[(method, target)] if status == 200 else JSON
+        expected = routes[(method, target)] if status == 200 else JSON
         if (status not in REPLIES or observed.get('content-type') != expected
                 or any(observed.get(name.lower()) != value for name, value in SECURITY_HEADERS.items())):
             fail()
         body = _body(peer, first, observed.get('content-length', ''), expires, MAX_RESPONSE)
-        accepted = backend.response_cookies(target, cookies) if pending and binding is None else _response_cookies(cookies)
+        accepted = backend.response_cookies(target, cookies) if pending and binding is None else _response_cookies(cookies, cookie_names)
         return status, expected, accepted, body
 
 
@@ -430,6 +440,12 @@ def _send(connection, status, kind, cookies, body):
 
 
 class _Transport(socketserver.BaseRequestHandler):
+    def read(self, connection, config, expires):
+        return _request(connection, config, expires)
+
+    def respond(self, config, backend, request):
+        return _upstream(config, backend, *request)
+
     def handle(self):
         server = self.server
         if IPv4Address(self.client_address[0]) not in server.allowed:
@@ -438,7 +454,7 @@ class _Transport(socketserver.BaseRequestHandler):
             self.request.settimeout(3)
             with server.context.wrap_socket(self.request, server_side=True) as secured:
                 try:
-                    request = _request(secured, server.config, time.monotonic() + 4)
+                    request = self.read(secured, server.config, time.monotonic() + 4)
                 except LookupError:
                     _send(secured, 404, JSON, (), b'{"error":"Recovery route was not found."}')
                     return
@@ -446,7 +462,7 @@ class _Transport(socketserver.BaseRequestHandler):
                     _send(secured, 400, JSON, (), b'{"error":"Invalid recovery request."}')
                     return
                 try:
-                    response = _upstream(server.config, server.backend, *request)
+                    response = self.respond(server.config, server.backend, request)
                 except (OSError, ValueError):
                     response = UNAVAILABLE
                 _send(secured, *response)
@@ -459,6 +475,7 @@ class EdgeServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = False
     block_on_close = True
     timeout = 0.2
+    request_handler = _Transport
 
     def __init__(self, listener, *, config, context, backend=None):
         port = urlsplit(config['origin']).port
@@ -467,7 +484,7 @@ class EdgeServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
                 or listener.getsockname() != address or backend is not None and type(backend) not in (BackendTLS,PendingBackendTLS)):
             fail()
-        super().__init__(address, _Transport, bind_and_activate=False)
+        super().__init__(address, self.request_handler, bind_and_activate=False)
         self.socket.close()
         self.socket = listener
         self.allowed = IPv4Network(config['allow'])
@@ -510,7 +527,9 @@ def server_context(chain, key, hostname):
     return context
 
 
-def dynamic_identity(uid, gid):
+def dynamic_identity(uid, gid, *, principal=PRINCIPAL):
+    if type(principal) is not str or principal not in (PRINCIPAL, SECONDARY_PRINCIPAL):
+        fail()
     if not all(61184 <= number <= 65519 for number in (uid, gid)):
         fail()
     for path, value in (('/etc/passwd', uid), ('/etc/group', gid)):
@@ -520,14 +539,21 @@ def dynamic_identity(uid, gid):
             fail()
         for row in database.splitlines():
             fields = row.split(b':')
-            if len(fields) >= 3 and (fields[0] == PRINCIPAL.encode() or fields[2] == str(value).encode()):
+            if len(fields) >= 3 and (fields[0] == principal.encode() or fields[2] == str(value).encode()):
                 fail()
 
 
-def _privileges():
-    if os.getuid() != os.geteuid() or os.getgid() != os.getegid() or set(os.getgroups()) - {os.getgid()}:
+def _privileges(*, principal=PRINCIPAL, require_proof_broker=False):
+    required_groups = set()
+    if require_proof_broker:
+        if principal != SECONDARY_PRINCIPAL:
+            fail()
+        from .recovery_secondary_proof import broker_group_id
+        required_groups.add(broker_group_id())
+    if (os.getuid() != os.geteuid() or os.getgid() != os.getegid()
+            or set(os.getgroups()) - {os.getgid()} != required_groups):
         fail()
-    dynamic_identity(os.getuid(), os.getgid())
+    dynamic_identity(os.getuid(), os.getgid(), principal=principal)
     with open('/proc/self/status', 'rb') as stream:
         body = stream.read(16385)
     if len(body) > 16384 or not re.search(rb'^NoNewPrivs:[ \t]+1$', body, re.M):

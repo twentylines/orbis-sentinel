@@ -23,6 +23,7 @@ API = BASE + '/api/v1'
 ASSETS = '/sentinel/recovery-assets/'
 BACKEND_HANDSHAKE_TIMEOUT = 3
 LOCAL_EDGE_PUBLICATION = 'X-Orbis-Sentinel-Local-Edge'
+CSRF_HEADER = 'x-orbis-sentinel-csrf'
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 _ROOT = Path(__file__).resolve().parents[2] / 'web'
 _ASSETS = {'recovery.css': 'text/css; charset=utf-8', 'recovery.js': 'text/javascript; charset=utf-8'}
@@ -63,7 +64,86 @@ def _decode(body):
     return value
 
 
-class RecoveryApplication:
+def _request_rejection(method, path, headers, body, *, origin, host):
+    if (headers.get('host') != host or len(path) > 2048 or len(body) > 32768
+            or headers.get('origin', origin) != origin):
+        return _json(400, {'error': 'Invalid recovery request.'})
+    if method not in ('GET', 'POST'):
+        return _json(405, {'error': 'Unsupported recovery request.'})
+    if method == 'GET' and body:
+        return _json(400, {'error': 'Invalid recovery request.'})
+    return None
+
+
+def _post_rejection(method, headers, origin):
+    if method == 'POST' and (headers.get('origin') != origin or headers.get('content-type') != 'application/json'):
+        return _json(403, {'error': 'Invalid recovery origin.'})
+    return None
+
+
+def _logout_csrf(headers, body):
+    if _decode(body) != {}:
+        raise ValueError('Invalid session request')
+    return headers.get(CSRF_HEADER, '')
+
+
+def observed_status(provider):
+    value = provider()
+    if (type(value) is not dict or set(value) != {'schema', 'protocolVersion', 'components'}
+            or value['schema'] != 'orbis-sentinel.status.v1' or type(value['protocolVersion']) is not int
+            or value['protocolVersion'] != 1 or type(value['components']) is not dict
+            or set(value['components']) != {'orbis', 'sentinel'}):
+        raise ValueError('Invalid observed status')
+
+    def component(name):
+        item = value['components'][name]
+        if type(item) is not dict or set(item) != {'installedVersion', 'availableVersion', 'state'}:
+            raise ValueError('Invalid observed component')
+        return ComponentStatus(installed_version=item['installedVersion'], available_version=item['availableVersion'], state=item['state'])
+
+    return build_status(component('orbis'), component('sentinel'))
+
+
+def observed_progress(provider):
+    value = provider() if provider is not None else {
+        'schema': 'orbis-sentinel.progress.v1', 'available': False, 'progress': None,
+        'ageMs': None, 'sourceState': 'unavailable'}
+    if (type(value) is not dict or set(value) != {'schema', 'available', 'progress', 'ageMs', 'sourceState'}
+            or value['schema'] != 'orbis-sentinel.progress.v1' or type(value['available']) is not bool
+            or value['sourceState'] not in ('ready', 'stale', 'unavailable', 'starting')
+            or value['ageMs'] is not None and (type(value['ageMs']) is not int or not 0 <= value['ageMs'] <= 2 ** 53 - 1)
+            or value['available'] and (value['sourceState'] != 'ready' or value['ageMs'] is None or value['ageMs'] > 5000)
+            or value['sourceState'] == 'starting' and value['ageMs'] is not None
+            or not value['available'] and value['progress'] is not None):
+        raise ValueError('Invalid observed progress')
+    progress = validate_progress(value['progress']) if value['available'] else None
+    return {'schema': value['schema'], 'available': value['available'], 'progress': progress,
+            'ageMs': value['ageMs'], 'sourceState': value['sourceState']}
+
+
+class _BrowserCookies:
+    def _cookie(self, name, value='', *, clear=False, readable=False):
+        result = f'{self.prefix}{name}={value}; Path=/; SameSite=Strict; Max-Age={0 if clear else 3600}'
+        if self.secure:
+            result += '; Secure'
+        if not readable:
+            result += '; HttpOnly'
+        return result
+
+    def _cookies(self, raw):
+        found = {}
+        for part in raw.split(';'):
+            name, separator, value = part.strip().partition('=')
+            if not name.startswith(self.prefix):
+                continue
+            if not separator or name in found:
+                raise ValueError('Ambiguous cookie')
+            _token(value)
+            found[name] = value
+        return found
+
+
+class RecoveryApplication(_BrowserCookies):
     """Providers are enrolled privileged dependencies, never request parameters.
 
     verify(digest, challenge, request) must invoke the protected credential worker
@@ -149,55 +229,11 @@ class RecoveryApplication:
         finally:
             self._return_dispatch.release()
 
-    def _cookie(self, name, value='', *, clear=False, readable=False):
-        result = f'{self.prefix}{name}={value}; Path=/; SameSite=Strict; Max-Age={0 if clear else 3600}'
-        if self.secure:
-            result += '; Secure'
-        if not readable:
-            result += '; HttpOnly'
-        return result
-
-    def _cookies(self, raw):
-        found = {}
-        for part in raw.split(';'):
-            name, separator, value = part.strip().partition('=')
-            if not name.startswith(self.prefix):
-                continue
-            if not separator or name in found:
-                raise ValueError('Ambiguous cookie')
-            _token(value)
-            found[name] = value
-        return found
-
     def _status(self):
-        value = self.status()
-        if (type(value) is not dict or set(value) != {'schema', 'protocolVersion', 'components'}
-                or value['schema'] != 'orbis-sentinel.status.v1' or type(value['protocolVersion']) is not int
-                or value['protocolVersion'] != 1 or type(value['components']) is not dict
-                or set(value['components']) != {'orbis', 'sentinel'}):
-            raise ValueError('Invalid observed status')
-        def component(name):
-            item = value['components'][name]
-            if type(item) is not dict or set(item) != {'installedVersion', 'availableVersion', 'state'}:
-                raise ValueError('Invalid observed component')
-            return ComponentStatus(installed_version=item['installedVersion'], available_version=item['availableVersion'], state=item['state'])
-        return build_status(component('orbis'), component('sentinel'))
+        return observed_status(self.status)
 
     def _progress(self):
-        value = self.progress() if self.progress is not None else {
-            'schema': 'orbis-sentinel.progress.v1', 'available': False, 'progress': None,
-            'ageMs': None, 'sourceState': 'unavailable'}
-        if (type(value) is not dict or set(value) != {'schema', 'available', 'progress', 'ageMs', 'sourceState'}
-                or value['schema'] != 'orbis-sentinel.progress.v1' or type(value['available']) is not bool
-                or value['sourceState'] not in ('ready', 'stale', 'unavailable', 'starting')
-                or value['ageMs'] is not None and (type(value['ageMs']) is not int or not 0 <= value['ageMs'] <= 2 ** 53 - 1)
-                or value['available'] and (value['sourceState'] != 'ready' or value['ageMs'] is None or value['ageMs'] > 5000)
-                or value['sourceState'] == 'starting' and value['ageMs'] is not None
-                or not value['available'] and value['progress'] is not None):
-            raise ValueError('Invalid observed progress')
-        progress = validate_progress(value['progress']) if value['available'] else None
-        return {'schema': value['schema'], 'available': value['available'], 'progress': progress,
-                'ageMs': value['ageMs'], 'sourceState': value['sourceState']}
+        return observed_progress(self.progress)
 
     def handle(self, method, path, headers, body=b''):
         try:
@@ -206,13 +242,9 @@ class RecoveryApplication:
                     self.check()
                 except Exception:
                     raise RuntimeError('Recovery configuration is unavailable.') from None
-            if (headers.get('host') != self.host or len(path) > 2048 or len(body) > 32768
-                    or headers.get('origin', self.origin) != self.origin):
-                return _json(400, {'error': 'Invalid recovery request.'})
-            if method not in ('GET', 'POST'):
-                return _json(405, {'error': 'Unsupported recovery request.'})
-            if method == 'GET' and body:
-                return _json(400, {'error': 'Invalid recovery request.'})
+            rejected = _request_rejection(method, path, headers, body, origin=self.origin, host=self.host)
+            if rejected is not None:
+                return rejected
             if method == 'GET' and path.startswith(ASSETS):
                 name = path[len(ASSETS):]
                 if name in _ASSETS:
@@ -228,8 +260,9 @@ class RecoveryApplication:
                 reset = () if cookies else tuple(self._cookie(name, clear=True, readable=name == 'csrf') for name in ('session', 'csrf'))
                 return Reply(200, _asset('recovery.html'), 'text/html; charset=utf-8', (self._cookie('binding', binding), *reset))
             cookies = self._cookies(headers.get('cookie', ''))
-            if method == 'POST' and (headers.get('origin') != self.origin or headers.get('content-type') != 'application/json'):
-                return _json(403, {'error': 'Invalid recovery origin.'})
+            rejected = _post_rejection(method, headers, self.origin)
+            if rejected is not None:
+                return rejected
             if 'x-orbis-sentinel-return-probe' in headers:
                 probe = headers['x-orbis-sentinel-return-probe']
                 if (self.controller_return is None or (method, path) not in self._controller_routes
@@ -292,9 +325,7 @@ class RecoveryApplication:
                     return _json(200, {'authenticated': False}, tuple(self._cookie(name, clear=True, readable=name == 'csrf') for name in ('session', 'csrf')))
                 return _json(200, {'authenticated': True, 'method': session['method'], 'expiresAtMs': session['expiresAtMs']})
             if method == 'POST' and path == API + '/logout':
-                if _decode(body) != {}:
-                    raise ValueError('Invalid session request')
-                csrf = headers.get('x-orbis-sentinel-csrf', '')
+                csrf = _logout_csrf(headers, body)
                 if token is not None:
                     self.sessions.logout(token=token, origin=self.origin, csrf=csrf)
                 return _json(200, {'authenticated': False}, tuple(self._cookie(name, clear=True, readable=name == 'csrf') for name in ('session', 'csrf'))
@@ -356,6 +387,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _application_response(self, headers, body):
+        return self.server.application.handle(self.command, self.path, headers, body)
+
     def _handle(self):
         self.close_connection = True
         names = [name.lower() for name in self.headers.keys()]
@@ -375,7 +409,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             headers = {key.lower(): value for key, value in self.headers.items()}
             binding = headers.pop(LOCAL_EDGE_PUBLICATION.lower(), None)
             if binding is None:
-                reply = self.server.application.handle(self.command, self.path, headers, body)
+                reply = self._application_response(headers, body)
             else:
                 try:
                     self.server.check_local_edge_publication(binding)
@@ -383,7 +417,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     reply = _json(503, {'error': 'Recovery is temporarily unavailable. Try again shortly.'})
                 else:
                     approved_edge = binding
-                    reply = self.server.application.handle(self.command, self.path, headers, body)
+                    reply = self._application_response(headers, body)
         self.send_response(reply.status)
         for name, value in [('Content-Type', reply.content_type), ('Content-Length', str(len(reply.body))), ('Cache-Control', 'no-store'),
                             ('Content-Security-Policy', CSP), ('X-Content-Type-Options', 'nosniff'), ('Referrer-Policy', 'no-referrer'),
@@ -412,6 +446,7 @@ class RecoveryHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """
     daemon_threads = False
     block_on_close = True
+    request_handler = _Handler
 
     def __init__(self, address, application, *, backend=None):
         if address[0] != '127.0.0.1':
@@ -424,7 +459,7 @@ class RecoveryHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._backend = backend
         self._draining = threading.Event()
         self._slots = threading.BoundedSemaphore(8)
-        super().__init__(address, _Handler)
+        super().__init__(address, self.request_handler)
 
     def check_local_edge_publication(self, binding):
         if self._backend is None or self._draining.is_set():
@@ -436,11 +471,13 @@ class RecoveryHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self.shutdown_request(request)
             return
         try:
-            accepted = (request,time.monotonic()+BACKEND_HANDSHAKE_TIMEOUT) if self._backend is not None else request
-            super().process_request(accepted,address)
+            super().process_request(self._accepted(request),address)
         except BaseException:
             self._slots.release()
             raise
+
+    def _accepted(self, request):
+        return (request,time.monotonic()+BACKEND_HANDSHAKE_TIMEOUT) if self._backend is not None else request
 
     def process_request_thread(self, request, address):
         try:

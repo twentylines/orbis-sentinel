@@ -1,5 +1,6 @@
 """Launch recovery from supervisor-owned configuration, without enrollment."""
 
+from functools import partial
 import json
 import os
 import select
@@ -92,7 +93,10 @@ def _status_response(body):
 
 def main(path):
     from .credential_floor import RECOVERY_ROOT
+    from .recovery_https_edge import LOCAL_ORIGIN
     from .recovery_listener_install import setup_profile
+    from .recovery_secondary_listener import SecondaryListenerSource
+    from .recovery_secondary_startup import hold_secondary_worker_provision
     original = {}
     stop = threading.Event()
     try:
@@ -101,13 +105,17 @@ def main(path):
             for signum in (signal.SIGTERM, signal.SIGINT):
                 original[signum] = signal.signal(signum, lambda *_: stop.set())
             value = config.data
+            installed = value['directory'] == str(RECOVERY_ROOT)
+            secondary = {}
+            if installed and setup is not None and setup.origin == LOCAL_ORIGIN and setup.backend is not None:
+                secondary['secondary'] = SecondaryListenerSource(partial(hold_secondary_worker_provision, setup))
             run_recovery(directory=value['directory'], image_id=value['imageId'], origin=value['origin'],
                          address=('127.0.0.1', value['listenPort']), status=lambda: read_status(value['statusSocket']),
                          progress=lambda: read_progress(value['statusSocket']),
                          handoff_status=lambda: read_handoff_status(value['statusSocket']),
                          stop=stop, check=setup.verify if setup is not None else config.verify, control=True, setup=setup,
-                         installed_listener=value['directory'] == str(RECOVERY_ROOT),
-                         backend=setup.backend if setup is not None else None)
+                         installed_listener=installed, backend=setup.backend if setup is not None else None,
+                         **secondary)
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
         print('Sentinel recovery could not start or continue. Its protected configuration needs review.', file=sys.stderr)

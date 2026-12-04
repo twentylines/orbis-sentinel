@@ -136,7 +136,7 @@
                 <div><dt>Operation</dt><dd id="update-operation"></dd></div>
               </dl>
             </section>
-            <section class="availability" aria-labelledby="access-title">
+            <section class="availability" id="recovery-availability" aria-labelledby="access-title">
               <h2 id="access-title">Recovery sign-in</h2>
               <ul>
                 <li id="account-readiness"></li>
@@ -146,6 +146,7 @@
               <p>Keep the emergency key separate from the host and test sign-in before you need it.</p>
             </section>
           </section>
+          <p id="ssh-fallback" class="description" hidden>If Tailscale recovery is unavailable, use your existing SSH login to forward port 9443, then open <code>https://localhost:9443/sentinel/recovery/</code>.</p>
         </div>
       </section>
       <noscript>Enable JavaScript to sign in to Orbis Sentinel.</noscript>

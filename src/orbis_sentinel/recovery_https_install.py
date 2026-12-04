@@ -1,6 +1,7 @@
 """Retained Root plan and immutable TLS generations for the recovery edge."""
 
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from ipaddress import IPv4Address
 import fcntl
 import grp
@@ -2018,6 +2019,25 @@ def _held_private_listener(public,reference,marker_raw,packet):
         verify()
 
 
+@dataclass(frozen=True)
+class LocalRecoveryPredecessor:
+    installation_id: str
+    attachment_sha256: str
+    setup_sha256: str
+    primary_pair_sha256: str
+    anchor_generation: str
+    anchor_receipt_sha256: str
+    active_generation: str
+    active_receipt_sha256: str
+    certificate_sha256: str
+    ca_sha256: str
+    listener_plan_sha256: str
+    worker_receipt_sha256: str
+    main_sha256: str
+    edge_observation_sha256: str
+    worker_observation_sha256: str
+
+
 class EdgeInstall:
     def __init__(self, verify_package, system=None, *, renewal_runtime=None):
         self.verify_package = verify_package
@@ -2257,6 +2277,102 @@ class EdgeInstall:
                       _subdirectory(operations, operation, create=True) as directory):
                     _new_file(directory.path / 'request.json', encoded(request), 0o600)
             return self.review(operation, verify_preparation=verify_preparation)
+
+    def inspect_local_predecessor(self):
+        """Read bound localhost custody without preparing or authorizing a route."""
+        return self._inspect_local_predecessor(probe=True)
+
+    def inspect_local_startup_owner(self):
+        """Read the original recovery owner from files, services and procfs."""
+        return self._inspect_local_predecessor(probe=False)
+
+    def _inspect_local_predecessor(self, *, probe):
+        with self._held_local_predecessor(probe=probe) as (predecessor, _, _):
+            return predecessor
+
+    @contextmanager
+    def hold_local_setup_pair(self):
+        """Read the retained original pair identity for disjoint secondary key preparation."""
+        from .recovery_backend_tls import held_prepared_pair
+
+        with self._held_local_predecessor(probe=False) as (_, plan, intent):
+            with held_prepared_pair(plan, intent, current=False) as pair:
+                yield pair
+
+    @contextmanager
+    def _held_local_predecessor(self, *, probe):
+        from .recovery_listener_install import _observe_root_listener
+
+        publisher._root()
+        with (PrivateDirectory(STATE) as root, closing(publisher._Pins()) as pins,
+              ExitStack() as resources):
+            journal = None
+            journal_exists = os.path.lexists(root.path / LOCAL_RENEWAL)
+            # The local renewal writer holds this journal before taking the state lock.
+            if journal_exists:
+                journal = resources.enter_context(_subdirectory(root, LOCAL_RENEWAL))
+                fcntl.flock(journal.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(root.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+            def verify_idle():
+                for name in ('writer-fence.json', '.writer-fence.json.pending', '.active.pending',
+                             '.' + ATTACHMENT + '.pending', '.' + RUNTIME_ADOPTION + '.pending'):
+                    _absence(root, name)
+                if (os.path.lexists(root.path / LOCAL_RENEWAL) != journal_exists
+                        or _runtime_switch_pending(root)
+                        or any(_renewal_pending(root, name) for name in
+                               (LOCAL_RENEWAL, 'automatic-renewal', PRIVATE_RENEWAL, LAYOUT_MIGRATION))):
+                    fail()
+                if journal is not None:
+                    journal.verify()
+                root.verify()
+                pins.verify()
+
+            verify_idle()
+            active = _prior_link(root)
+            marker_raw = _read_fixed(pins, root.path / ATTACHMENT, 0o600)
+            marker = _canonical(marker_raw)
+            operation, installation = marker.get('operationId'), marker.get('installationId')
+            if not all(hash_value(value) for value in (active, operation, installation)):
+                fail()
+            directory = root.path / ATTACHMENTS / operation
+            packet = _canonical(_read_fixed(pins, directory / 'edge.json', 0o600))
+            anchor = _canonical(_read_fixed(pins, directory / 'public.json', 0o600))
+            if (packet.get('origin') != LOCAL_ORIGIN
+                    or set(anchor) != {'generation', 'receiptSha256', 'profileSha256', 'certificateSha256'}
+                    or not all(hash_value(value) for value in anchor.values())):
+                fail()
+
+            with (held_renewed_public_edge(anchor, installation, self.verify_package, ingress=LOCAL_INGRESS,
+                                           require_attachment=active != anchor['generation']) as public,
+                  _held_private_listener(public, anchor, marker_raw, packet) as (plan, intent, check_listener)):
+                attachment = EdgeAttachment(packet, public, root, anchor=anchor)
+                if (encoded(attachment.value()) != marker_raw or public.reference['generation'] != active
+                        or public.request['profile'] != _local_profile() or not hash_value(public.facts['trustSha256'])):
+                    fail()
+                edge = attachment.observe(self.system)
+                worker = _observe_root_listener(plan, intent, self.system)
+                if probe:
+                    # Compare the live, hostname-checked leaf without touching a session.
+                    public.probe()
+                check_listener()
+                if (attachment.observe(self.system) != edge
+                        or _observe_root_listener(plan, intent, self.system) != worker
+                        or _prior_link(root) != active):
+                    fail()
+                verify_idle()
+                predecessor = LocalRecoveryPredecessor(
+                    installation_id=installation, attachment_sha256=digest(marker_raw),
+                    setup_sha256=plan['markerSha256'], primary_pair_sha256=intent['pairSha256'],
+                    anchor_generation=anchor['generation'], anchor_receipt_sha256=anchor['receiptSha256'],
+                    active_generation=active, active_receipt_sha256=public.reference['receiptSha256'],
+                    certificate_sha256=public.facts['certificateSha256'], ca_sha256=public.facts['trustSha256'],
+                    listener_plan_sha256=digest(encoded(plan)), worker_receipt_sha256=plan['workerReceiptSha256'],
+                    main_sha256=digest(encoded(plan['main'])), edge_observation_sha256=digest(encoded(edge)),
+                    worker_observation_sha256=digest(encoded(worker)),
+                )
+                yield predecessor, plan, intent
+                verify_idle()
 
     def renew_tailscale(self):
         """Advance the dedicated native certificate on its previously approved route."""

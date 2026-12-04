@@ -135,6 +135,7 @@ dd { margin: 0; text-align: right; overflow-wrap: anywhere; min-width: 0; }
 .recovery-setup details { margin-block-end: 1rem; }
 .recovery-setup summary { cursor: pointer; }
 .recovery-setup code, .availability code { overflow-wrap: anywhere; }
+#ssh-fallback { margin: 1.25rem 0 0; overflow-wrap: anywhere; }
 :is(#setup-title, .recovery-setup summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 #retry-options { max-width: 100%; }
 @keyframes form-arm { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }

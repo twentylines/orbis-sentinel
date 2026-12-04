@@ -1,6 +1,7 @@
 """Recovery listener owned by the separately admitted root supervisor."""
 
 from contextlib import ExitStack
+from functools import partial
 import os
 import sys
 import threading
@@ -15,6 +16,9 @@ from .recovery_main_passkeys import RecoveryMainPasskeys
 from .recovery_bootstrap import RecoveryBootstrap
 from .bootstrap_control import RootBootstrapControl, RootBootstrapControlServer
 from .controller_return_readiness import ControllerReturnGateway
+from .recovery_https_edge import LOCAL_ORIGIN
+from .recovery_secondary_admission import hold_active
+from .recovery_secondary_listener import SecondaryListenerSource, supervise_secondary
 
 
 def _require_root():
@@ -23,7 +27,7 @@ def _require_root():
 
 
 def run_recovery(*, directory, image_id, origin, address, status, stop, ready=None, check=None, control=False,
-                 setup=None, installed_listener=False, backend=None, progress=None, handoff_status=None):
+                 setup=None, installed_listener=False, backend=None, progress=None, handoff_status=None, secondary=None):
     """Serve an enrolled realm with fixed controller return in installed mode.
 
     The supervisor supplies admitted storage, an independently retained immutable
@@ -39,7 +43,9 @@ def run_recovery(*, directory, image_id, origin, address, status, stop, ready=No
             or type(control) is not bool or type(installed_listener) is not bool
             or setup is not None and not control
             or backend is not (setup.backend if setup is not None else None)
-            or backend is not None and not installed_listener):
+            or backend is not None and not installed_listener
+            or secondary is not None and (type(secondary) is not SecondaryListenerSource or origin != LOCAL_ORIGIN
+                                          or backend is None or not control)):
         raise ValueError('Recovery requires explicit supervisor dependencies.')
     if check is not None:
         check()
@@ -49,7 +55,8 @@ def run_recovery(*, directory, image_id, origin, address, status, stop, ready=No
             raise ValueError('Recovery requires its exact private listener credentials.')
         backend.verify()
     with ExitStack() as resources:
-        sessions = RecoverySessions(directory, setup=setup)
+        options = {'secondary_admission': partial(hold_active, secondary.verify_current)} if secondary is not None else {}
+        sessions = RecoverySessions(directory, setup=setup, **options)
         resources.callback(sessions.close)
         worker = RecoveryWorker(sessions, image_id=image_id)
         resources.callback(worker.close)
@@ -102,6 +109,16 @@ def run_recovery(*, directory, image_id, origin, address, status, stop, ready=No
                     threads.append(thread)
             if ready is not None:
                 ready(server.server_address)
+            if secondary is not None:
+                end_secondary = threading.Event()
+                reconcile = threading.Thread(target=supervise_secondary, kwargs={
+                    'source': secondary, 'sessions': sessions, 'setup': setup,
+                    'status': status, 'progress': progress,
+                    'key_verification': application._key_verification, 'stop': end_secondary,
+                }, name='orbis-sentinel-secondary-supervisor')
+                reconcile.start()
+                resources.callback(reconcile.join)
+                resources.callback(end_secondary.set)
             while not stop.wait(0.1):
                 if check is not None:
                     check()

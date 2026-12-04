@@ -44,6 +44,28 @@ RECOVERY_TAILSCALE_MEMBERS = {
     "packaging/systemd/orbis-sentinel-recovery-tailscale-boot.service",
 }
 RECOVERY_RENEWAL_COMMAND = "--renew-tailscale-recovery-https"
+
+RECOVERY_SECONDARY_COMMANDS = {
+    "--recovery-secondary-https-edge", "--recovery-secondary-proof-broker", "--relay-recovery-secondary-tailscale",
+    "--activate-secondary-tailscale-recovery",
+    "--resume-secondary-tailscale-recovery",
+    "--prepare-secondary-tailscale-recovery", "--review-secondary-tailscale-recovery",
+    "--approve-secondary-tailscale-recovery",
+    "--secondary-tailscale-recovery-status",
+    "--prepare-dedicated-tailscale-companion", "--run-dedicated-tailscale-companion",
+    "--sign-in-dedicated-tailscale-companion",
+    "--prepare-dedicated-tailscale-ingress",
+}
+RECOVERY_SECONDARY_MEMBERS = {
+    *(f"src/orbis_sentinel/recovery_secondary_{name}.py" for name in (
+        "admission", "backend", "broker", "credential_writer", "credentials", "edge", "edge_client", "gateway",
+        "https_activation", "https_namespace", "https_stage", "install", "listener", "material", "policy", "preflight",
+        "proof", "provision", "relay", "review", "startup", "status", "units",
+    )),
+    "src/orbis_sentinel/runtime.py", "src/orbis_sentinel/recovery_tailscale_companion_plan.py",
+    "src/orbis_sentinel/recovery_tailscale_companion_install.py", "src/orbis_sentinel/recovery_tailscale_companion_login.py",
+    "web/recovery.html", "web/recovery.js", "web/recovery.css",
+}
 RECOVERY_RENEWAL_MEMBERS = {
     "packaging/systemd/orbis-sentinel-recovery-renewal.service",
     "packaging/systemd/orbis-sentinel-recovery-renewal.timer",
@@ -270,7 +292,7 @@ def _scan(snapshot, sink=None):
                     if len(data) > 262144:
                         raise StageError("Runtime declaration exceeds its size bound")
                     known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND}
-                             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS)
+                             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS | RECOVERY_SECONDARY_COMMANDS)
                     runtime_commands = frozenset(node.value for node in ast.walk(ast.parse(data))
                                                  if isinstance(node,ast.Constant) and isinstance(node.value,str)
                                                  and node.value in known)
@@ -324,6 +346,11 @@ def _manifest(files, value, initializer, version, *, runtime_https=False):
     if ((RECOVERY_TAILSCALE_COMMANDS.intersection(commands) or RECOVERY_TAILSCALE_MEMBERS.intersection(declared))
             and not (edge | RECOVERY_TAILSCALE_MEMBERS).issubset(declared)):
         raise StageError("Release has an incomplete Tailscale recovery contract")
+    if (RECOVERY_SECONDARY_COMMANDS.intersection(commands)
+            or any(name.startswith("src/orbis_sentinel/recovery_secondary_") for name in declared)):
+        if (not RECOVERY_SECONDARY_COMMANDS <= commands or not (
+                RECOVERY_SECONDARY_MEMBERS | edge | RECOVERY_BACKEND_MEMBERS | RECOVERY_TAILSCALE_MEMBERS) <= declared.keys()):
+            raise StageError("Release has an incomplete secondary recovery contract")
     if ((RECOVERY_RENEWAL_COMMAND in commands or RECOVERY_RENEWAL_MEMBERS.intersection(declared))
             and not (edge | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_RENEWAL_MEMBERS).issubset(declared)):
         raise StageError("Release has an incomplete Tailscale recovery renewal contract")

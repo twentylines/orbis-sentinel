@@ -111,7 +111,8 @@ async function page(t, { keyOnly = false, savedSession = false, failedLogin = fa
   progressValue = { schema: 'orbis-sentinel.progress.v1', available: false, progress: null, ageMs: null, sourceState: 'unavailable' },
   holdHandoff = false, holdHandoffAt = 1, handoffValue = unavailableHandoff, handoffCode = 200,
   approvalValue, approvalCode = 200, holdApproval = false, returnValue, returnCode = 200, holdReturn = false,
-  origin = 'https://sentinel.example.test' } = {}) {
+  origin = 'https://sentinel.example.test', recoveryAccess, authenticationOptions,
+  cookie = 'orbis-sentinel-local-csrf=synthetic-csrf' } = {}) {
   // A DOM port exercises the shipped controller; rendered layout is checked separately.
   const html = await readFile(new URL('../web/recovery.html', import.meta.url), 'utf8');
   const elements = new Map();
@@ -146,9 +147,10 @@ async function page(t, { keyOnly = false, savedSession = false, failedLogin = fa
   const reply = (value, code = 200) => ({ ok: code === 200, status: code, json: async () => value });
   const globals = {
     performance: { now: () => elapsed },
-    document: { cookie: 'orbis-sentinel-local-csrf=synthetic-csrf', hidden: false,
+    document: { cookie, hidden: false,
       get activeElement() { return elements.get(focused); },
-      documentElement: { dataset: {} }, getElementById: element, addEventListener: (name, action) => listeners.set(name, action) },
+      documentElement: { dataset: recoveryAccess === undefined ? {} : { recoveryAccess } },
+      getElementById: element, addEventListener: (name, action) => listeners.set(name, action) },
     window: { location: new URL(origin), addEventListener: (name, action) => listeners.set(name, action) },
     localStorage: { getItem: () => null, setItem: (name, value) => storage.push([name, value]) },
     fetch: async (url, init) => {
@@ -159,7 +161,8 @@ async function page(t, { keyOnly = false, savedSession = false, failedLogin = fa
         if (calls.length === 1 && setupPending) return reply({ error: 'Sign-in could not be completed. Try again.' }, 401);
         if (calls.length === 1 && firstOptionsError) return reply({ error: 'Recovery is temporarily unavailable.' }, 503);
         if (optionsError && calls.filter((call) => call.route === 'options').length > 1) throw optionsError;
-        const options = { password: !keyOnly, recoveryKey: true, passkey: false, totp: { password: !keyOnly, passkey: false } };
+        const options = authenticationOptions ??
+          { password: !keyOnly, recoveryKey: true, passkey: false, totp: { password: !keyOnly, passkey: false } };
         if (holdReconnect && calls.filter((call) => call.route === 'options').length > 1)
           return new Promise((resolve) => { releaseOptions = () => resolve(reply(options)); });
         return reply(options);
@@ -194,7 +197,7 @@ async function page(t, { keyOnly = false, savedSession = false, failedLogin = fa
         if (holdReturn) return new Promise((resolve) => { releaseReturn = (value) => resolve(reply(value)); });
         return reply(value, returnCode);
       }
-      if (route === 'logout') return reply({ authenticated: false });
+      if (route === 'logout' || route === 'active') return reply({ authenticated: route === 'active' });
       throw new Error(`Unexpected controller route: ${route}`);
     },
     setTimeout: (action, delay) => {
@@ -436,6 +439,91 @@ test('key-only recovery hides and removes required account factors and sends onl
   await ui.element('sign-out').fire('click');
   assert.equal(ui.focus(), 'recovery-key');
   await ui.release();
+});
+
+test('the Tailscale root attribute limits the shared portal to emergency key, status, progress and sign-out', async (t) => {
+  const ui = await page(t, {
+    recoveryAccess: 'tailscale',
+    authenticationOptions: { password: true, recoveryKey: true, passkey: true, totp: { password: true, passkey: true } },
+    cookie: '__Host-orbis-sentinel-csrf=primary; orbis-sentinel-local-csrf=local; __Host-orbis-secondary-recovery-csrf=remote',
+    progressValue: progressEnvelope(updateJob({ phase: 'downloading', download: { phase: 'downloading', currentBytes: 1, totalBytes: 4 } })),
+    handoffValue: handoffEnvelope(),
+  });
+  assert.equal(ui.element('account-fields').hidden, true);
+  assert.equal(ui.element('passkey').hidden, true);
+  assert.equal(ui.element('use-recovery-key').hidden, true);
+  assert.equal(ui.element('recovery-key').required, true);
+  for (const field of ['username', 'password', 'totp']) assert.equal(ui.element(field).required, false);
+  ui.element('passkey').fire('click');
+  ui.element('use-recovery-key').fire('click');
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['options', 'session']);
+
+  const key = 'orbis-recovery-' + randomBytes(32).toString('base64url');
+  ui.element('recovery-key').value = key;
+  ui.element('sign-in').fire('submit');
+  await ui.settle();
+  await ui.release();
+  assert.deepEqual(ui.calls.find(({ route }) => route === 'challenge').body, { method: 'recovery-key' });
+  assert.deepEqual(ui.calls.find(({ route }) => route === 'login').body.credentials, { method: 'recovery-key', recoveryKey: key });
+  assert.equal(ui.element('recovery-key').value, '');
+  assert.equal(ui.element('overview').hidden, false);
+  assert.equal(ui.element('handoff-status').hidden, true);
+  assert.equal(ui.element('recovery-availability').hidden, true);
+  assert.equal(ui.element('ssh-fallback').hidden, false);
+  assert.equal(ui.element('orbis-state').textContent, 'Unavailable');
+  assert.equal(ui.element('sentinel-state').textContent, 'Healthy');
+  assert.equal(ui.element('update-bar').getAttribute('value'), '25');
+
+  ui.element('review-return').fire('click');
+  ui.element('confirm-return').fire('submit');
+  ui.element('cancel-return').fire('click');
+  ui.listeners.get('pagehide')();
+  ui.listeners.get('pageshow')();
+  ui.listeners.get('online')();
+  ui.listeners.get('pointerdown')();
+  await ui.element('sign-out').fire('click');
+  for (const route of ['active', 'logout'])
+    assert.equal(ui.calls.find((call) => call.route === route)?.headers['X-Orbis-Sentinel-CSRF'], 'remote');
+  assert.equal(ui.focus(), 'recovery-key');
+  assert.equal(ui.element('overview').hidden, true);
+  assert.equal(ui.timers.size, 0);
+  assert.deepEqual(new Set(ui.calls.map(({ route }) => route)),
+    new Set(['options', 'session', 'challenge', 'login', 'status', 'progress', 'active', 'logout']));
+});
+
+test('secondary readiness never falls back to primary credentials or host setup instructions', async (t) => {
+  const ui = await page(t, {
+    recoveryAccess: 'tailscale',
+    authenticationOptions: { password: true, recoveryKey: false, passkey: true, totp: { password: true, passkey: true } },
+  });
+  assert.equal(ui.element('sign-in').hidden, true);
+  assert.equal(ui.element('recovery-setup').hidden, true);
+  assert.equal(ui.element('ssh-fallback').hidden, false);
+  assert.match(ui.element('notice').textContent, /Emergency key sign-in could not be checked/);
+  await ui.tick(5000);
+  assert.deepEqual(ui.calls.map(({ route }) => route), ['options', 'options']);
+});
+
+test('secondary logout never uses primary CSRF cookies when its own cookie is missing', async (t) => {
+  const ui = await page(t, { recoveryAccess: 'tailscale', keyOnly: true, savedSession: true,
+    cookie: '__Host-orbis-sentinel-csrf=primary; orbis-sentinel-local-csrf=local' });
+  await ui.element('sign-out').fire('click');
+  assert.equal(ui.calls.find(({ route }) => route === 'logout').headers['X-Orbis-Sentinel-CSRF'], '');
+  await ui.release();
+});
+
+test('a Tailscale hostname or nonexact root attribute keeps the original portal mode', async (t) => {
+  const ui = await page(t, { recoveryAccess: 'TAILSCALE', savedSession: true,
+    origin: 'https://sentinel.example.ts.net/?recoveryAccess=tailscale', handoffValue: handoffEnvelope() });
+  await ui.release();
+  assert.equal(ui.element('account-fields').hidden, false);
+  assert.equal(ui.element('handoff-status').hidden, false);
+  assert.ok(ui.calls.some(({ route }) => route === 'handoff-status'));
+  await ui.element('sign-out').fire('click');
+  assert.equal(ui.calls.find(({ route }) => route === 'logout').headers['X-Orbis-Sentinel-CSRF'], 'synthetic-csrf');
+  const html = await readFile(new URL('../web/recovery.html', import.meta.url), 'utf8');
+  assert.match(html, /<html lang="en">/);
+  assert.match(html, /id="ssh-fallback"[^>]+hidden>/);
 });
 
 test('switching sign-in methods clears secrets, changes native validation and restores the relevant focus', async (t) => {

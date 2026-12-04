@@ -19,11 +19,14 @@ from .writer_journal import mount_id, seal
 
 LISTENER_ROOT = Path('/etc/orbis-sentinel/recovery-backend')
 AUTHORITY_ROOT = Path('/root/.local/state/orbis-sentinel/recovery-backend')
+SECONDARY_LISTENER_ROOT = Path('/etc/orbis-sentinel/recovery-secondary-backend')
+SECONDARY_AUTHORITY_ROOT = Path('/root/.local/state/orbis-sentinel/recovery-secondary-backend')
 SERVER_NAME = BACKEND_NAME
 CLIENT_NAME = 'sentinel-edge.invalid'
 MODE = 'builtin-private-tls.v1'
 PAIR = 'orbis.sentinel-recovery-backend-pair.v1'
 IDENTITY = 'orbis.sentinel-recovery-backend-authority.v1'
+SECONDARY_STAGE = 'orbis.sentinel-recovery-secondary-material.v1'
 SUCCESSOR = 'orbis.sentinel-recovery-backend-successor.v1'
 SELECTION = 'orbis.sentinel-recovery-backend-selection.v1'
 SECONDS_PER_DAY = 86400
@@ -473,19 +476,32 @@ def prepare_pair(plan, intent, check, *, expected_sha=None):
     return _prepare_generation(binding,check,expected_sha=expected_sha)
 
 
+def _role_roots(binding):
+    if binding['schema'] == SECONDARY_STAGE:
+        return SECONDARY_LISTENER_ROOT, SECONDARY_AUTHORITY_ROOT
+    return LISTENER_ROOT, AUTHORITY_ROOT
+
+
+def _server_name(binding):
+    if binding['schema'] == SECONDARY_STAGE:
+        return backend_server_name(binding['pairId'])
+    return backend_server_name(binding.get('generationId'))
+
+
 def _prepare_generation(binding, check, *, expected_sha=None, forbidden_keys=frozenset()):
     from .recovery_https_install import _exact_component, _ssl
     from .recovery_worker_provision import _subdirectory
 
     pair = binding.get('generationId',binding['pairId'])
-    server_name = backend_server_name(binding.get('generationId'))
+    server_name = _server_name(binding)
+    listener_root, authority_root = _role_roots(binding)
     check()
     if expected_sha is not None and (not hash_value(expected_sha) or any(
-            not (folder/pair).is_dir() for folder in (LISTENER_ROOT,AUTHORITY_ROOT))):
+            not (folder/pair).is_dir() for folder in (listener_root,authority_root))):
         fail()
-    for path in (LISTENER_ROOT, AUTHORITY_ROOT):
+    for path in (listener_root, authority_root):
         _make_role_root(path)
-    with (PrivateDirectory(LISTENER_ROOT) as listen_root, PrivateDirectory(AUTHORITY_ROOT) as auth_root,
+    with (PrivateDirectory(listener_root) as listen_root, PrivateDirectory(authority_root) as auth_root,
           _subdirectory(listen_root,pair,create=True) as listener, _subdirectory(auth_root,pair,create=True) as authority):
         fcntl.flock(authority.fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
         _generation_prefix(listener,authority,complete=expected_sha is not None)
@@ -639,9 +655,13 @@ def open_successor_listener(marker, marker_sha, config, enrollment_sha, receipt)
 def _open_listener_generation(owner,generation,*,anchor=None,expected_sha=None):
     from .recovery_worker_provision import _subdirectory
 
-    if not hash_value(generation) or (expected_sha is not None and not hash_value(anchor)):
+    secondary = owner['schema'] == SECONDARY_STAGE
+    if (not hash_value(generation) or (expected_sha is not None and not hash_value(anchor))
+            or (secondary and (anchor is not None or expected_sha is not None))):
         fail()
-    with (PrivateDirectory(LISTENER_ROOT) as root, _subdirectory(root,generation) as directory, ExitStack() as resources):
+    listener_root, _ = _role_roots(owner)
+    with (PrivateDirectory(listener_root) as root,
+          _subdirectory(root,generation) as directory, ExitStack() as resources):
         if set(os.listdir(directory.fd)) != LISTENER_FILES:
             fail()
         def get(name, limit):
@@ -655,7 +675,7 @@ def _open_listener_generation(owner,generation,*,anchor=None,expected_sha=None):
                 or value['schema'] != PAIR or any(type(value[name]) is not dict for name in ('binding','server','client'))):
             fail()
         binding = value['binding']
-        approval = {'approvalSha256','reviewSha256','scopeSha256'}
+        approval = set() if secondary else {'approvalSha256','reviewSha256','scopeSha256'}
         fields = set(owner)|approval
         material = digest(record.body)
         if expected_sha is not None:
@@ -678,7 +698,7 @@ def _open_listener_generation(owner,generation,*,anchor=None,expected_sha=None):
                 or server['keySha256'] != digest(key.body) or server['leafSha256'] == client['leafSha256']):
             fail()
 
-        name = backend_server_name(binding.get('generationId'))
+        name = _server_name(binding)
         if (_validate_authority(ca.body,None,generation,directory.path) != (value['caSha256'],
                     (value['caNotBeforeSec'],value['caNotAfterSec']))
                 or _validate_leaf(leaf.body,key.body,ca.body,role='server',pair=generation,path=directory.path,
@@ -1034,10 +1054,10 @@ def held_successor_pair(plan,intent,receipt,*,current=True):
 
 
 @contextmanager
-def held_prepared_pair(plan, intent):
+def held_prepared_pair(plan, intent, *, current=True):
     """Reopen both protected roles without any path that can create material."""
     binding = binding_for(plan,intent)
-    with _held_generation(binding,binding['pairId'],intent['pairSha256']) as pair:
+    with _held_generation(binding,binding['pairId'],intent['pairSha256'],current=current) as pair:
         yield pair
 
 
@@ -1045,9 +1065,11 @@ def held_prepared_pair(plan, intent):
 def _held_generation(owner,generation,material_sha,*,anchor=None,current=True):
     from .recovery_worker_provision import _subdirectory
 
-    if not hash_value(generation) or not hash_value(material_sha):
+    if (not hash_value(generation) or not hash_value(material_sha)
+            or (owner['schema'] == SECONDARY_STAGE and anchor is not None)):
         fail()
-    with (PrivateDirectory(LISTENER_ROOT) as local, PrivateDirectory(AUTHORITY_ROOT) as root,
+    listener_root, authority_root = _role_roots(owner)
+    with (PrivateDirectory(listener_root) as local, PrivateDirectory(authority_root) as root,
           _subdirectory(local,generation) as listener, _subdirectory(root,generation) as authority,
           ExitStack() as pins):
         def sources(directory, inventory):
@@ -1077,7 +1099,7 @@ def _held_generation(owner,generation,material_sha,*,anchor=None,current=True):
         for role, files, directory in (('server',server,listener),('client',client,authority)):
             facts = _validate_leaf(files[role+'.pem'].body,files[role+'-key.pem'].body,ca,
                                    role=role,pair=generation,path=directory.path,
-                                   server_name=backend_server_name(binding.get('generationId')),
+                                   server_name=_server_name(binding),
                                    current=current)
             public_keys.add(facts['publicKeySha256'])
             key_sha = facts['keySha256']
@@ -1085,7 +1107,7 @@ def _held_generation(owner,generation,material_sha,*,anchor=None,current=True):
             if public != record[role]:
                 fail()
         if (len(public_keys) != 3 or _document(client[MANIFEST].body) != {**record,'clientKeySha256':key_sha}
-                or client['server.cnf'].body != _extension('server',backend_server_name(binding.get('generationId')))
+                or client['server.cnf'].body != _extension('server',_server_name(binding))
                 or client['client.cnf'].body != _extension('client',CLIENT_NAME)):
             fail()
 

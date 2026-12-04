@@ -107,10 +107,14 @@ export function handoffView(value) {
 
 export async function start() {
   const element = (id) => document.getElementById(id);
+  const secondary = document.documentElement.dataset.recoveryAccess === 'tailscale';
+  const cookiePrefixes = secondary
+    ? ['__Host-orbis-secondary-recovery-'] : ['__Host-orbis-sentinel-', 'orbis-sentinel-local-'];
+  const disabledOptions = { password: false, recoveryKey: false, passkey: false, totp: { password: false, passkey: false } };
   let authenticated = false;
   let busy = false;
-  let usingRecoveryKey = false;
-  let options = { password: false, recoveryKey: false, passkey: false, totp: { password: false, passkey: false } };
+  let usingRecoveryKey = secondary;
+  let options = disabledOptions;
   let poll;
   let lastActivity = 0;
   let generation = 0;
@@ -139,7 +143,7 @@ export async function start() {
     element('notice').dataset.error = String(error);
   };
   const cookie = (suffix) => {
-    for (const prefix of ['__Host-orbis-sentinel-', 'orbis-sentinel-local-']) {
+    for (const prefix of cookiePrefixes) {
       const name = prefix + suffix + '=';
       const item = document.cookie.split(';').map((value) => value.trim()).find((value) => value.startsWith(name));
       if (item) return item.slice(name.length);
@@ -175,8 +179,10 @@ export async function start() {
     element('submit').textContent = value ? message : 'Sign in';
   };
   const updateMethod = () => {
-    if (!options.password) usingRecoveryKey = true;
-    if (!options.recoveryKey) usingRecoveryKey = false;
+    if (!secondary) {
+      if (!options.password) usingRecoveryKey = true;
+      if (!options.recoveryKey) usingRecoveryKey = false;
+    }
     element('account-fields').hidden = usingRecoveryKey;
     element('recovery-key-field').hidden = !usingRecoveryKey;
     element('recovery-key').required = usingRecoveryKey;
@@ -187,14 +193,16 @@ export async function start() {
     element('totp').required = !usingRecoveryKey && options.totp.password;
     element('use-recovery-key').hidden = !options.recoveryKey || !options.password;
     element('use-recovery-key').textContent = usingRecoveryKey ? 'Use Orbis sign-in' : 'Use a recovery key';
-    if (!authenticated) element('page-description').textContent = usingRecoveryKey
-      ? 'Sign in with your saved recovery key.' : 'Sign in with your Orbis operator account.';
+    if (!authenticated) element('page-description').textContent = secondary
+      ? 'Sign in with your emergency key over Tailscale.'
+      : usingRecoveryKey ? 'Sign in with your saved recovery key.' : 'Sign in with your Orbis operator account.';
   };
   const loadOptions = async () => {
     const current = generation;
     const result = await request('/options');
     if (leaving || current !== generation) return false;
-    options = result;
+    if (secondary && result?.recoveryKey !== true) throw new Error('Emergency key sign-in is unavailable.');
+    options = secondary ? { ...disabledOptions, recoveryKey: true } : result;
     updateMethod();
     return true;
   };
@@ -333,6 +341,7 @@ export async function start() {
     renderHandoff(handoffUnavailable);
   };
   const clearHandoff = ({ resetReturn = false } = {}) => {
+    if (secondary) return;
     handoffGeneration++;
     clearTimeout(handoffPoll);
     handoffDisplay++;
@@ -344,7 +353,7 @@ export async function start() {
     }
     renderHandoff(handoffChecking);
   };
-  const canPollHandoff = () => authenticated && !document.hidden && !leaving;
+  const canPollHandoff = () => !secondary && authenticated && !document.hidden && !leaving;
   const freshHeld = () => {
     if (!heldScope) return false;
     if (performance.now() < heldDeadline) return true;
@@ -395,7 +404,7 @@ export async function start() {
       if (canPollHandoff()) handoffPoll = setTimeout(refreshHandoff, 2000);
     }
   };
-  element('review-return').addEventListener('click', async () => {
+  const reviewReturn = async () => {
     if (returnBusy || returnPending || !canPollHandoff() || !freshHeld()) return;
     const scope = { ...heldScope };
     const current = ++returnSequence;
@@ -435,16 +444,16 @@ export async function start() {
       returnBusy = false;
       renderReturn();
     }
-  });
-  element('cancel-return').addEventListener('click', () => {
+  };
+  const cancelReturn = () => {
     if (returnBusy) return;
     returnSequence++;
     clearReturnApproval();
     returnNotice();
     renderReturn();
     if (heldScope) element('review-return').focus();
-  });
-  element('confirm-return').addEventListener('submit', async (event) => {
+  };
+  const confirmReturn = async (event) => {
     event.preventDefault();
     if (returnBusy || !returnApproval || !canPollHandoff() || !freshHeld()) return;
     const approval = returnApproval;
@@ -484,7 +493,18 @@ export async function start() {
       renderReturn();
       if (canPollHandoff()) void refreshHandoff();
     }
-  });
+  };
+  if (secondary) {
+    element('handoff-status').hidden = true;
+    element('recovery-availability').hidden = true;
+    element('recovery-setup').hidden = true;
+    element('ssh-fallback').hidden = false;
+    updateMethod();
+  } else {
+    element('review-return').addEventListener('click', reviewReturn);
+    element('cancel-return').addEventListener('click', cancelReturn);
+    element('confirm-return').addEventListener('submit', confirmReturn);
+  }
   const signedIn = () => {
     authenticated = true;
     generation++;
@@ -497,11 +517,13 @@ export async function start() {
     element('password').value = '';
     element('totp').value = '';
     element('recovery-key').value = '';
-    element('account-readiness').textContent = options.password ? 'Orbis operator sign-in is available.' : 'Orbis operator sign-in is not enrolled.';
-    element('key-readiness').textContent = options.recoveryKey ? 'Emergency key sign-in is available.' : 'Emergency key sign-in is not enrolled.';
-    const address = window.location?.protocol === 'https:' ? new URL(portal, window.location.origin).href : null;
-    element('recovery-address-row').hidden = address === null;
-    if (address !== null) element('recovery-address').textContent = address;
+    if (!secondary) {
+      element('account-readiness').textContent = options.password ? 'Orbis operator sign-in is available.' : 'Orbis operator sign-in is not enrolled.';
+      element('key-readiness').textContent = options.recoveryKey ? 'Emergency key sign-in is available.' : 'Emergency key sign-in is not enrolled.';
+      const address = window.location?.protocol === 'https:' ? new URL(portal, window.location.origin).href : null;
+      element('recovery-address-row').hidden = address === null;
+      if (address !== null) element('recovery-address').textContent = address;
+    }
     for (const name of ['orbis', 'sentinel']) {
       element(name + '-version').textContent = 'Checking…';
       element(name + '-state').textContent = 'Checking…';
@@ -516,7 +538,8 @@ export async function start() {
   };
   const signIn = async (method) => {
     if (busy || leaving) return;
-    if (method !== 'passkey') method = usingRecoveryKey ? 'recovery-key' : 'password';
+    if (secondary) method = 'recovery-key';
+    else if (method !== 'passkey') method = usingRecoveryKey ? 'recovery-key' : 'password';
     let focusAfter;
     setBusy(true);
     notice(method === 'passkey' ? 'Waiting for your passkey…' : 'Signing in…');
@@ -557,15 +580,17 @@ export async function start() {
     }
   };
   element('sign-in').addEventListener('submit', (event) => { event.preventDefault(); void signIn('password'); });
-  element('passkey').addEventListener('click', () => { void signIn('passkey'); });
-  element('use-recovery-key').addEventListener('click', () => {
-    if (busy) return;
-    usingRecoveryKey = !usingRecoveryKey;
-    for (const name of ['password', 'totp', 'recovery-key']) element(name).value = '';
-    updateMethod();
-    notice('');
-    element(usingRecoveryKey ? 'recovery-key' : 'username').focus();
-  });
+  if (!secondary) {
+    element('passkey').addEventListener('click', () => { void signIn('passkey'); });
+    element('use-recovery-key').addEventListener('click', () => {
+      if (busy) return;
+      usingRecoveryKey = !usingRecoveryKey;
+      for (const name of ['password', 'totp', 'recovery-key']) element(name).value = '';
+      updateMethod();
+      notice('');
+      element(usingRecoveryKey ? 'recovery-key' : 'username').focus();
+    });
+  }
   element('sign-out').addEventListener('click', async () => {
     if (busy) return;
     setBusy(true);
@@ -634,12 +659,17 @@ export async function start() {
     } catch (error) {
       if (leaving || current !== generation) return;
       element('sign-in').hidden = true;
-      element('recovery-setup').hidden = false;
-      element('enrollment-steps').hidden = error.status !== 401;
+      if (!secondary) {
+        element('recovery-setup').hidden = false;
+        element('enrollment-steps').hidden = error.status !== 401;
+      }
       element('page-description').textContent = 'Recovery sign-in is unavailable.';
-      notice(error.status === 401
-        ? 'Sentinel is reachable. Sign-in will appear when recovery access is active.'
-        : 'Sentinel sign-in could not be checked. Reconnecting automatically.', error.status !== 401);
+      const message = secondary
+        ? 'Emergency key sign-in could not be checked. Retrying automatically.'
+        : error.status === 401
+          ? 'Sentinel is reachable. Sign-in will appear when recovery access is active.'
+          : 'Sentinel sign-in could not be checked. Reconnecting automatically.';
+      notice(message, error.status !== 401);
     } finally {
       connecting = false;
       if (connectionNeeded && !authenticated && !document.hidden && !leaving) poll = setTimeout(connect, 5000);

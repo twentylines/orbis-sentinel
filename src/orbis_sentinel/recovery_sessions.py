@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -27,6 +28,22 @@ _LISTENER_SETUP_STORE = 'listener-setup-store.json'
 
 class RecoverySessionError(ValueError):
     """Recovery authentication is unavailable, expired or invalid."""
+
+
+@dataclass(frozen=True)
+class SecondaryRecoveryAdmission:
+    """Identity of a reviewed secondary route connected to the primary owner.
+
+    The receipt digest identifies one active admission. The protected publisher
+    must issue a new digest after replacement or retirement, even on the same
+    origin. A browser request must never supply this value.
+    """
+
+    origin: str
+    installation: str
+    setup_sha256: str
+    primary_pair_sha256: str
+    receipt_sha256: str
 
 
 def _fail():
@@ -106,7 +123,9 @@ class RecoverySessions:
     credential worker. The gateway still enforces TLS, Host/Origin and cookie policy.
     """
 
-    def __init__(self, directory, *, clock=None, setup=None):
+    def __init__(self, directory, *, clock=None, setup=None, secondary_admission=None):
+        if secondary_admission is not None and (setup is None or not callable(secondary_admission)):
+            _fail()
         self._clock = clock or (lambda: time.time_ns() // 1_000_000)
         self._return_monotonic = time.monotonic_ns
         self._return_clock_state = None
@@ -120,6 +139,7 @@ class RecoverySessions:
         self._borrowers = {}
         self._closing = False
         self._setup = setup
+        self._secondary_admission = secondary_admission
         self._setup_reservation = None
         self._db = None
         self._files = []
@@ -189,6 +209,20 @@ class RecoverySessions:
                 CREATE TABLE IF NOT EXISTS listener_setup_binding (id INTEGER PRIMARY KEY CHECK(id=1), marker TEXT NOT NULL);
                 INSERT OR IGNORE INTO operator_enrollment VALUES (1,0,NULL,NULL,NULL);
             ''')
+            if self._secondary_admission is not None:
+                # Browser authority already expires when this connection closes.
+                # Keep remote rows invisible to the local controller and old owners.
+                self._db.executescript('''
+                    CREATE TEMP TABLE secondary_challenges (
+                        digest TEXT PRIMARY KEY, binding TEXT NOT NULL, method TEXT NOT NULL CHECK(method='recovery-key'),
+                        created INTEGER NOT NULL, revision TEXT NOT NULL, origin TEXT NOT NULL, admission TEXT NOT NULL
+                    );
+                    CREATE TEMP TABLE secondary_sessions (
+                        digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, revision TEXT NOT NULL,
+                        method TEXT NOT NULL CHECK(method='recovery-key'), created INTEGER NOT NULL, touched INTEGER NOT NULL,
+                        origin TEXT NOT NULL, admission TEXT NOT NULL
+                    );
+                ''')
             self._transaction(self._check_setup_binding)
             # No pre-restart browser authority survives a new owner instance.
             self._transaction(lambda: (self._db.execute('DELETE FROM challenges'), self._db.execute('DELETE FROM sessions'),
@@ -376,6 +410,50 @@ class RecoverySessions:
                 _fail()
 
         self._transaction(check)
+
+    @contextmanager
+    def _hold_secondary(self, secondary):
+        """Pin protected admission before acquiring the credential transaction.
+
+        The worker supplies the lease factory. It must verify the current
+        protected receipt under its publication lock and hold that lock through
+        context exit. Both this lease and the caller's admitted transport must
+        independently name the same receipt.
+        """
+        if secondary is None:
+            yield
+            return
+        from .recovery_https_edge import TAILSCALE_INGRESS, loopback_ingress
+
+        if (type(secondary) is not SecondaryRecoveryAdmission or self._secondary_admission is None
+                or loopback_ingress(_origin(secondary.origin)) != TAILSCALE_INGRESS
+                or any(type(digest) is not str or not _HEX.fullmatch(digest) for digest in (
+                    secondary.installation, secondary.setup_sha256, secondary.primary_pair_sha256, secondary.receipt_sha256))):
+            _fail()
+        try:
+            with self._secondary_admission() as current:
+                if type(current) is not SecondaryRecoveryAdmission or current != secondary:
+                    _fail()
+                yield
+        except (OSError, ValueError):
+            _fail()
+
+    def _scope_origin(self, identity, secondary):
+        if secondary is None:
+            return identity['origin']
+        from .recovery_https_edge import LOCAL_ORIGIN
+
+        setup = self._setup
+        if (identity['origin'] != LOCAL_ORIGIN or setup is None or setup.origin != LOCAL_ORIGIN or setup.backend is None
+                or (setup.installation, setup.sha256, setup.backend.pair_sha256) != (
+                    secondary.installation, secondary.setup_sha256, secondary.primary_pair_sha256)):
+            _fail()
+        return secondary.origin
+
+    @staticmethod
+    def _check_record_scope(row, origin, secondary):
+        if secondary is not None and (row['origin'], row['admission']) != (origin, secondary.receipt_sha256):
+            _fail()
 
     def _write_identity(self, profile):
         self._bootstrap_idle()
@@ -887,34 +965,48 @@ class RecoverySessions:
             return self._bootstrap_activation_receipt(proof.operation, proof.plan, proof.ack)
         return self._transaction(write)
 
-    def challenge(self, *, method, origin, browser_binding):
+    def challenge(self, *, method, origin, browser_binding, secondary=None):
         binding = _token(browser_binding)
-        if method not in ('password', 'passkey', 'recovery-key'):
+        if method not in ('password', 'passkey', 'recovery-key') or (secondary is not None and method != 'recovery-key'):
             _fail()
         raw = secrets.token_urlsafe(32)
+        table = 'challenges' if secondary is None else 'temp.secondary_challenges'
+
         def write():
             now = self._now()
             identity = self._identity(method)
-            if origin != identity['origin'] or (method == 'passkey' and not identity['credentials']):
+            if origin != self._scope_origin(identity, secondary) or (method == 'passkey' and not identity['credentials']):
                 _fail()
-            self._db.execute('DELETE FROM challenges WHERE created<?', (now - _CHALLENGE_MS,))
+            self._db.execute(f'DELETE FROM {table} WHERE created<?', (now - _CHALLENGE_MS,))
+            if secondary is not None:
+                self._db.execute('DELETE FROM temp.secondary_challenges WHERE origin!=? OR admission!=?',
+                                 (origin, secondary.receipt_sha256))
             emergency = method == 'recovery-key'
-            count = self._db.execute("SELECT count(*) FROM challenges WHERE (method='recovery-key')=?", (emergency,)).fetchone()[0]
+            count = self._db.execute(f"SELECT count(*) FROM {table} WHERE (method='recovery-key')=?", (emergency,)).fetchone()[0]
+            record = (_token(raw), binding, method, now, identity['revision'])
             if count >= (8 if emergency else 32):
                 _fail()
-            self._db.execute('INSERT INTO challenges VALUES (?,?,?,?,?)', (_token(raw), binding, method, now, identity['revision']))
+            if secondary is None:
+                self._db.execute('INSERT INTO challenges VALUES (?,?,?,?,?)', record)
+            else:
+                self._db.execute('INSERT INTO temp.secondary_challenges VALUES (?,?,?,?,?,?,?)',
+                                 (*record, origin, secondary.receipt_sha256))
             return {'challenge': raw, 'expiresAtMs': now + _CHALLENGE_MS}
-        return self._transaction(write)
+        with self._hold_secondary(secondary):
+            return self._transaction(write)
 
-    def _consume_challenge(self, challenge, browser_binding, origin, methods):
+    def _consume_challenge(self, challenge, browser_binding, origin, methods, *, secondary=None):
         digest, binding = _token(challenge), _token(browser_binding)
+        challenges = 'challenges' if secondary is None else 'temp.secondary_challenges'
+
         def consume():
             now = self._now()
-            row = self._db.execute('SELECT * FROM challenges WHERE digest=?', (digest,)).fetchone()
+            row = self._db.execute(f'SELECT * FROM {challenges} WHERE digest=?', (digest,)).fetchone()
             if row is None or row['method'] not in methods:
                 _fail()
             identity = self._identity(row['method'])
-            if (not secrets.compare_digest(row['binding'], binding) or origin != identity['origin']
+            self._check_record_scope(row, origin, secondary)
+            if (not secrets.compare_digest(row['binding'], binding) or origin != self._scope_origin(identity, secondary)
                     or row['revision'] != identity['revision'] or not 0 <= now - row['created'] <= _CHALLENGE_MS):
                 _fail()
             table = 'key_attempts' if row['method'] == 'recovery-key' else 'attempts'
@@ -923,35 +1015,47 @@ class RecoverySessions:
                 _fail()
             start, count = (rate['start'], rate['count'] + 1) if rate and now - rate['start'] < 60_000 else (now, 1)
             self._db.execute('INSERT OR REPLACE INTO ' + table + ' VALUES (1,?,?)', (start, count))
-            self._db.execute('DELETE FROM challenges WHERE digest=?', (digest,))
+            self._db.execute(f'DELETE FROM {challenges} WHERE digest=?', (digest,))
             return identity, dict(row)
         return self._transaction(consume)
 
-    def _create_session(self, identity, method, now):
+    def _create_session(self, identity, method, now, *, secondary=None):
         self._publication_idle()
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        self._db.execute('DELETE FROM sessions WHERE created<? OR touched<?', (now - _SESSION_MS, now - _IDLE_MS))
+        table = 'sessions' if secondary is None else 'temp.secondary_sessions'
+        self._db.execute(f'DELETE FROM {table} WHERE created<? OR touched<?', (now - _SESSION_MS, now - _IDLE_MS))
+        if secondary is not None:
+            self._db.execute('DELETE FROM temp.secondary_sessions WHERE origin!=? OR admission!=?',
+                             (secondary.origin, secondary.receipt_sha256))
         emergency = method == 'recovery-key'
-        count = self._db.execute("SELECT count(*) FROM sessions WHERE (method='recovery-key')=?", (emergency,)).fetchone()[0]
+        count = self._db.execute(f"SELECT count(*) FROM {table} WHERE (method='recovery-key')=?", (emergency,)).fetchone()[0]
         if count >= (4 if emergency else 16):
             _fail()
-        self._db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?)', (_token(token), _token(csrf), identity['revision'], method, now, now))
-        live = {row[0] for row in self._db.execute('SELECT digest FROM sessions')}
-        self._return_sessions = {key: value for key, value in self._return_sessions.items() if key in live}
-        self._return_sessions[_token(token)] = self._return_now(wall=now)[1]
+        digest = _token(token)
+        record = (digest, _token(csrf), identity['revision'], method, now, now)
+        if secondary is None:
+            self._db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?)', record)
+            live = {row[0] for row in self._db.execute('SELECT digest FROM sessions')}
+            self._return_sessions = {key: value for key, value in self._return_sessions.items() if key in live}
+            self._return_sessions[digest] = self._return_now(wall=now)[1]
+        else:
+            self._db.execute('INSERT INTO temp.secondary_sessions VALUES (?,?,?,?,?,?,?,?)',
+                             (*record, secondary.origin, secondary.receipt_sha256))
         return {'token': token, 'csrfToken': csrf, 'accountId': identity.get('accountId'), 'expiresAtMs': now + _IDLE_MS}
 
-    def complete_recovery_key(self, *, challenge, browser_binding, origin, recovery_key):
-        with self._mutex:
-            identity, pending = self._consume_challenge(challenge, browser_binding, origin, ('recovery-key',))
+    def complete_recovery_key(self, *, challenge, browser_binding, origin, recovery_key, secondary=None):
+        with self._hold_secondary(secondary), self._mutex:
+            identity, pending = self._consume_challenge(challenge, browser_binding, origin, ('recovery-key',), secondary=secondary)
             # Commit consumption before checking the secret, including malformed keys.
             if not secrets.compare_digest(_recovery_key_digest(recovery_key), identity['digest']):
                 _fail()
             def finish():
                 now = self._now()
-                if self._identity('recovery-key') != identity or not 0 <= now - pending['created'] <= _CHALLENGE_MS:
+                current = self._identity('recovery-key')
+                if (current != identity or origin != self._scope_origin(current, secondary)
+                        or not 0 <= now - pending['created'] <= _CHALLENGE_MS):
                     _fail()
-                return self._create_session(identity, 'recovery-key', now)
+                return self._create_session(identity, 'recovery-key', now, secondary=secondary)
             return self._transaction(finish)
 
     def complete(self, *, challenge, browser_binding, origin, verifier):
@@ -998,8 +1102,13 @@ class RecoverySessions:
                 return self._create_session(identity, pending['method'], now)
             return self._transaction(finish)
 
-    def authentication_options(self):
+    def authentication_options(self, *, secondary=None):
         def read():
+            if secondary is not None:
+                origin = self._scope_origin(self._identity('recovery-key'), secondary)
+                return {'origin': origin, 'rpId': urlsplit(origin).hostname,
+                        'password': False, 'recoveryKey': True, 'credentialIds': [],
+                        'totp': {'password': False, 'passkey': False}}
             self._publication_idle()
             identities = self._db.execute('SELECT profile FROM identities WHERE active=1').fetchall()
             keys = self._db.execute('SELECT origin FROM recovery_keys WHERE active=1').fetchall()
@@ -1014,46 +1123,56 @@ class RecoverySessions:
                     'credentialIds': list(identity['credentials']) if identity else [],
                     'totp': {'password': bool(identity and identity['totpEnabled']),
                              'passkey': bool(identity and identity['totpEnabled'] and identity['requireTotpAfterPasskey'])}}
-        return self._transaction(read)
+        with self._hold_secondary(secondary):
+            return self._transaction(read)
 
-    def _session_record(self, digest, *, origin, csrf_digest=None, fresh=False, touch=True, now=None):
+    def _session_record(self, digest, *, origin, csrf_digest=None, fresh=False, touch=True, now=None, secondary=None):
         """Validate within the caller's existing store transaction."""
         now = self._now() if now is None else now
-        row = self._db.execute('SELECT * FROM sessions WHERE digest=?', (digest,)).fetchone()
+        table = 'sessions' if secondary is None else 'temp.secondary_sessions'
+        row = self._db.execute(f'SELECT * FROM {table} WHERE digest=?', (digest,)).fetchone()
         if row is None:
             _fail()
         identity = self._identity(row['method'])
-        if (row['revision'] != identity['revision'] or origin != identity['origin']
+        self._check_record_scope(row, origin, secondary)
+        if (row['revision'] != identity['revision'] or origin != self._scope_origin(identity, secondary)
                 or not 0 <= now - row['created'] <= _SESSION_MS or not 0 <= now - row['touched'] <= _IDLE_MS
                 or (csrf_digest is not None and not secrets.compare_digest(csrf_digest, row['csrf']))
                 or (fresh and (csrf_digest is None or now - row['created'] > _FRESH_MS))):
             _fail()
         if touch:
-            self._db.execute('UPDATE sessions SET touched=? WHERE digest=?', (now, digest))
+            self._db.execute(f'UPDATE {table} SET touched=? WHERE digest=?', (now, digest))
         return {'accountId': identity.get('accountId'), 'principal': 'recovery-key' if row['method'] == 'recovery-key' else 'orbis-operator',
                 'revision': identity['revision'], 'method': row['method'],
                 'fresh': now - row['created'] <= _FRESH_MS,
                 'expiresAtMs': min((now if touch else row['touched']) + _IDLE_MS, row['created'] + _SESSION_MS)}
 
-    def session(self, *, token, origin, csrf=None, fresh=False, touch=True):
+    def session(self, *, token, origin, csrf=None, fresh=False, touch=True, secondary=None):
         digest = _token(token)
         csrf_digest = _token(csrf) if csrf is not None else None
-        return self._transaction(lambda: self._session_record(digest, origin=origin, csrf_digest=csrf_digest,
-                                                              fresh=fresh, touch=touch))
+        with self._hold_secondary(secondary):
+            return self._transaction(lambda: self._session_record(digest, origin=origin, csrf_digest=csrf_digest,
+                                                                  fresh=fresh, touch=touch, secondary=secondary))
 
-    def logout(self, *, token, origin, csrf):
+    def logout(self, *, token, origin, csrf, secondary=None):
         digest = _token(token)
+        table = 'sessions' if secondary is None else 'temp.secondary_sessions'
+
         def write():
             self._publication_idle()
-            row = self._db.execute('SELECT csrf, revision, method FROM sessions WHERE digest=?', (digest,)).fetchone()
+            row = self._db.execute(f'SELECT * FROM {table} WHERE digest=?', (digest,)).fetchone()
             if row is None:
+                if secondary is not None:
+                    _fail()
                 return
             identity = self._identity(row['method'])
-            if (origin != identity['origin'] or row['revision'] != identity['revision']
+            self._check_record_scope(row, origin, secondary)
+            if (origin != self._scope_origin(identity, secondary) or row['revision'] != identity['revision']
                     or not secrets.compare_digest(_token(csrf), row['csrf'])):
                 _fail()
-            self._db.execute('DELETE FROM sessions WHERE digest=?', (digest,))
-        self._transaction(write)
+            self._db.execute(f'DELETE FROM {table} WHERE digest=?', (digest,))
+        with self._hold_secondary(secondary):
+            self._transaction(write)
 
     def close(self):
         with self._mutex:

@@ -134,10 +134,10 @@ class Pairs(unittest.TestCase):
             context.load_cert_chain(folder/(role+'.pem'),folder/(role+'-key.pem'))
         return context
 
-    def same_authority_different_client(self):
+    def same_authority_different_client(self, *, issuer=None):
         from orbis_sentinel.recovery_https_install import _ssl
 
-        issuer = self.private/PAIR
+        issuer = self.private/PAIR if issuer is None else issuer
         extra = self.root/'other-leaf'
         extra.mkdir(mode=0o700)
         private = extra/'client-key.pem'

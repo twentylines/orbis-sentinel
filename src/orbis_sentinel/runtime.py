@@ -278,6 +278,27 @@ def main(argv=None):
     source.add_argument("--apply-recovery-listener", metavar="PUBLISHER_OPERATION_ID")
     source.add_argument("--listener-https-probe", action="store_true", help=argparse.SUPPRESS)
     source.add_argument("--recovery-https-edge", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--recovery-secondary-https-edge", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--recovery-secondary-proof-broker", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--relay-recovery-secondary-tailscale", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--activate-secondary-tailscale-recovery", action="store_true",
+                        help="start the approved separate Tailscale recovery path")
+    source.add_argument("--resume-secondary-tailscale-recovery", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--prepare-secondary-tailscale-recovery", action="store_true",
+                        help="prepare the enrolled recovery node and independent credentials")
+    source.add_argument("--review-secondary-tailscale-recovery", action="store_true",
+                        help="verify the prepared recovery node and active administrator policy")
+    source.add_argument("--approve-secondary-tailscale-recovery", action="store_true",
+                        help="authorize the exact reviewed secondary recovery path")
+    source.add_argument("--secondary-tailscale-recovery-status", action="store_true",
+                        help="report the verified private recovery location and companion state")
+    source.add_argument("--prepare-dedicated-tailscale-companion", action="store_true",
+                        help="start the separate recovery node with its approved vendor executable")
+    source.add_argument("--run-dedicated-tailscale-companion", action="store_true", help=argparse.SUPPRESS)
+    source.add_argument("--sign-in-dedicated-tailscale-companion", action="store_true",
+                        help="start sign-in on the approved separate recovery companion")
+    source.add_argument("--prepare-dedicated-tailscale-ingress", action="store_true",
+                        help="verify administrator policy and prepare the private Tailscale route")
     source.add_argument("--verify-recovery-tailscale", metavar="PRIVATE_DIRECTORY",
                         help="verify the selected recovery TLS transport and active Tailscale policy")
     source.add_argument("--relay-recovery-tailscale", metavar="PRIVATE_DIRECTORY", help=argparse.SUPPRESS)
@@ -338,6 +359,13 @@ def main(argv=None):
     parser.add_argument("--staged-publisher-bundle", metavar="PROTECTED_FILE")
     parser.add_argument("--staged-publisher-run", metavar="RUN_ID")
     parser.add_argument("--staged-publisher-attempt", metavar="ATTEMPT")
+    parser.add_argument("--secondary-provision-sha256", metavar="SHA256")
+    parser.add_argument("--secondary-review-sha256", metavar="SHA256")
+    parser.add_argument("--secondary-pair-sha256", metavar="SHA256")
+    parser.add_argument("--companion-binary", metavar="PATH")
+    parser.add_argument("--companion-vendor-sha256", metavar="SHA256")
+    parser.add_argument("--companion-installation-id", metavar="SHA256")
+    parser.add_argument("--companion-client-sha256", metavar="SHA256")
     parser.add_argument("--disk-path", action="append", dest="paths", help="filesystem to monitor (repeatable)")
     parser.add_argument("--observer-socket", help="enrolled read-only host progress socket")
     parser.add_argument('--upgrade-observer-socket', help='enrolled independent read-only update progress socket')
@@ -355,6 +383,49 @@ def main(argv=None):
     unrelated = (*other_modes, args.installer_selection, args.host_copy_sha256)
     https_inputs = (args.https_review_sha256, args.https_approval_sha256)
     staged_inputs = (args.staged_publisher_bundle, args.staged_publisher_run, args.staged_publisher_attempt)
+    secondary_inputs = (args.secondary_provision_sha256, args.secondary_review_sha256, args.secondary_pair_sha256)
+    companion_inputs = (args.companion_binary, args.companion_vendor_sha256, args.companion_installation_id)
+    client_sha = args.companion_client_sha256
+    companion_sign_in = args.sign_in_dedicated_tailscale_companion or args.prepare_dedicated_tailscale_ingress
+    if args.prepare_dedicated_tailscale_companion or args.run_dedicated_tailscale_companion or companion_sign_in:
+        from .bootstrap_source import hash_value
+        from .recovery_tailscale_companion_plan import BINARY_PATHS
+        if (any(item is not None for item in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin,
+                                              *https_inputs, *staged_inputs, *secondary_inputs))
+                or companion_inputs[0] not in BINARY_PATHS or not all(hash_value(item) for item in companion_inputs[1:])
+                or (not hash_value(client_sha) if companion_sign_in else client_sha is not None)):
+            parser.error('Companion setup requires the approved vendor executable and paired installation identity.')
+        from .recovery_tailscale_companion_install import run_companion_daemon, run_companion_setup
+        try:
+            if args.run_dedicated_tailscale_companion:
+                return run_companion_daemon(*companion_inputs)
+            if companion_sign_in:
+                from .recovery_tailscale_companion_login import run_companion_sign_in
+                return run_companion_sign_in(*companion_inputs, client_sha,
+                                             prepare_ingress=args.prepare_dedicated_tailscale_ingress)
+            return run_companion_setup(*companion_inputs)
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+            print('Check the approved Tailscale companion installation and vendor package.', file=sys.stderr)
+            return 1
+    if any(item is not None for item in (*companion_inputs, client_sha)):
+        parser.error('Companion inputs require its explicit setup or service command.')
+    if args.prepare_secondary_tailscale_recovery or args.review_secondary_tailscale_recovery or args.approve_secondary_tailscale_recovery:
+        from .bootstrap_source import hash_value
+
+        if args.prepare_secondary_tailscale_recovery:
+            action, required = 'prepare', 0
+        elif args.review_secondary_tailscale_recovery:
+            action, required = 'review', 1
+        else:
+            action, required = 'approve', 3
+        if (any(item is not None for item in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin,
+                                              *https_inputs, *staged_inputs, *secondary_inputs[required:]))
+                or not all(hash_value(item) for item in secondary_inputs[:required])):
+            parser.error('Choose the secondary recovery command and provide its exact protected receipts.')
+        from .recovery_secondary_provision import run_secondary_setup
+        return run_secondary_setup(action, *secondary_inputs)
+    if any(item is not None for item in secondary_inputs):
+        parser.error('Secondary recovery receipts require a secondary review or approval.')
     if args.review_staged_host_source is not None:
         if (any(value is not None for value in (*other_modes, *worker_inputs, *listener_inputs,
                                                  *listener_origin, *https_inputs))
@@ -413,6 +484,28 @@ def main(argv=None):
         action = 'activate-local' if args.activate_local_recovery_https else 'prepare-local'
         return _run_https_install(action, None, None, None,
                                   selection=args.installer_selection, copy_sha=args.host_copy_sha256)
+    if args.recovery_secondary_https_edge or args.recovery_secondary_proof_broker or args.relay_recovery_secondary_tailscale:
+        if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
+            parser.error('Secondary recovery uses its fixed socket and independently held startup inputs.')
+        if args.recovery_secondary_https_edge:
+            from .recovery_secondary_edge import run_secondary_edge
+            return run_secondary_edge()
+        if args.relay_recovery_secondary_tailscale:
+            from .recovery_secondary_relay import run_secondary_relay
+            return run_secondary_relay()
+        from .recovery_secondary_startup import run_startup_proof_broker
+        return run_startup_proof_broker()
+    if (args.activate_secondary_tailscale_recovery or args.resume_secondary_tailscale_recovery
+            or args.secondary_tailscale_recovery_status):
+        if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
+            parser.error('Activation uses the exact approved secondary recovery setup.')
+        if args.secondary_tailscale_recovery_status:
+            from .recovery_secondary_status import run_secondary_status
+            return run_secondary_status()
+        from .recovery_secondary_install import run_secondary_install
+        if args.resume_secondary_tailscale_recovery:
+            return run_secondary_install(resume=True)
+        return run_secondary_install()
     https_operation = args.review_recovery_https or args.apply_recovery_https or args.export_recovery_https_ca
     if args.recovery_https_edge or https_operation is not None:
         if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin)):

@@ -148,6 +148,41 @@ class StageTests(unittest.TestCase):
             self.prepare(version="0.1.0-dev.11")
         self.assertEqual(list(self.releases.iterdir()), [])
 
+    def test_secondary_recovery_requires_its_entire_signed_contract_when_building_and_staging(self):
+        release = fixtures.release
+        runtime = 'src/orbis_sentinel/runtime.py'
+        configuration = ''.join(f'OPTION = {command!r}\n' for command in sorted(release.RECOVERY_SECONDARY_COMMANDS))
+        needed = release.RECOVERY_SECONDARY_MEMBERS | release.RECOVERY_TAILSCALE_MEMBERS | release.RECOVERY_BACKEND_MEMBERS
+        for name in needed:
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(configuration if name == runtime else '# fixture member\n')
+        broker = self.source / 'src/orbis_sentinel/recovery_secondary_broker.py'
+        broker.unlink()
+        with self.assertRaisesRegex(ValueError, 'secondary recovery contract'):
+            release.build_release(self.source, self.root / 'missing-broker')
+        broker.write_text('# fixture member\n')
+        self.package = release.build_release(self.source, self.root / 'complete')
+        self.artifact = Path(self.package['artifact'])
+
+        def omit_command(entries):
+            replacement = b"OPTION = '--recovery-secondary-https-edge'\n"
+            for member, data in entries:
+                if member.name == runtime:
+                    data = replacement
+                if member.name == 'release.json':
+                    manifest = json.loads(data)
+                    manifest['files'][runtime] = {'bytes': len(replacement),
+                                                  'sha256': hashlib.sha256(replacement).hexdigest()}
+                    data = json.dumps(manifest).encode()
+                yield member, data
+
+        artifact, checksum = self.changed_archive(omit_command)
+        with self.assertRaisesRegex(ValueError, 'secondary recovery contract'):
+            self.prepare(artifact, checksum)
+        installed = Path(self.prepare()['directory'])
+        self.assertTrue(all((installed / name).is_file() for name in needed))
+
     def test_rejects_archive_source_symlink(self):
         linked = self.root / "linked.tar.gz"
         linked.symlink_to(self.artifact)
