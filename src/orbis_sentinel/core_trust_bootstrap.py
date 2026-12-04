@@ -76,14 +76,14 @@ def _seal(info):
 
 
 @contextmanager
-def _directory(path, mode):
+def _directory(path, mode, *, parent_fd=None):
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise _fail()
     for ancestor in path.parents:
         info = ancestor.stat()
         if info.st_uid not in (0, _ROOT_UID) or info.st_mode & 0o022:
             raise _fail()
-    descriptor = os.open(path, DIRECTORY_FLAGS)
+    descriptor = os.open(path.name if parent_fd is not None else path, DIRECTORY_FLAGS, dir_fd=parent_fd)
     try:
         opened = os.fstat(descriptor)
         if opened.st_uid != _ROOT_UID or stat.S_IMODE(opened.st_mode) != mode:
@@ -182,8 +182,27 @@ def _acquire_roots(binary):
 
 
 @contextmanager
+def _store_directory(publishing):
+    with _directory(STORE.parent, 0o700) as (parent, check_parent):
+        if publishing:
+            try:
+                os.mkdir(STORE.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+        with _directory(STORE, 0o700, parent_fd=parent) as (directory, check_directory):
+            def check():
+                check_parent()
+                check_directory()
+
+            check()
+            if publishing:
+                os.fsync(parent)
+            yield directory, check
+
+
+@contextmanager
 def _store(architecture, *, publishing=False):
-    with _directory(STORE, 0o700) as (directory, check_directory):
+    with _store_directory(publishing) as (directory, check_directory):
         flags = FILE_FLAGS | (os.O_RDWR | os.O_CREAT if publishing else 0)
         descriptor = os.open(_LOCK, flags, 0o600, dir_fd=directory)
         try:
