@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -31,12 +33,16 @@ class Docker:
         self.removals = []
         self.lose_create_role = None
         self.lose_probe_result = False
+        self.exit_codes = {}
         self.result = dict(CAPABILITY)
         self.image = {'Id': IMAGE, 'Config': {'Labels': {
             'org.opencontainers.image.source': 'https://github.com/twentylines/orbis',
             'io.orbis.credential-writer-protocol': 'orbis.credentials.v1'}}, 'RootFS': {'Layers': ['sha256:' + 'b' * 64]}}
 
     def run(self, arguments, **_):
+        return self.exit_codes.get(arguments[0], 0), self.stdout(arguments)
+
+    def stdout(self, arguments):
         command = arguments[0]
         if command == 'image':
             return encoded(self.image)
@@ -200,6 +206,34 @@ class WorkerProvisionTests(unittest.TestCase):
         with PrivateDirectory(self.namespace) as namespace:
             return provision.require_retained_worker(namespace, review or self.review, self.docker)
 
+    def test_image_inspection_consumes_real_transport_result_and_refuses_nonzero_exit(self):
+        output = encoded(self.docker.image)
+        docker = recovery_worker._Docker('/fixture-docker-config')
+        spawn = subprocess.Popen
+
+        for code in (0, 17):
+            with self.subTest(code=code):
+                def inspect(command, **options):
+                    self.assertEqual(command, ['/usr/bin/docker', '--config', '/fixture-docker-config',
+                                              '--host', 'unix:///var/run/docker.sock', 'image', 'inspect',
+                                              '--format', '{{json .}}', IMAGE])
+                    return spawn([sys.executable, '-I', '-B', '-c',
+                                  'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); '
+                                  'raise SystemExit(int(sys.argv[2]))', output.hex(), str(code)], **options)
+
+                with mock.patch.object(recovery_worker.subprocess, 'Popen', side_effect=inspect):
+                    if code == 0:
+                        self.assertEqual(provision._image_facts(docker, IMAGE),
+                                         provision._image_facts(self.docker, IMAGE))
+                    else:
+                        with self.assertRaises(ValueError):
+                            provision._image_facts(docker, IMAGE)
+
+    def test_failed_container_list_is_not_counted_as_absence(self):
+        self.docker.exit_codes['ps'] = 1
+        with self.assertRaises(ValueError):
+            provision._find(self.docker, 'id=' + '1' * 64)
+
     def test_real_provisioner_has_one_inert_anchor_and_one_cleaned_probe(self):
         args = self.prepare()
         result = self.actor().apply(*args)
@@ -289,6 +323,18 @@ class WorkerProvisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.actor().apply(*args)
         self.assertEqual(len(self.docker.starts), 1)
+        self.assertEqual(self.docker.removals, [])
+        self.assertIsNotNone(self.guard.read())
+        self.assertFalse((self.namespace / provision.RECEIPTS).exists())
+
+    def test_nonzero_probe_with_valid_stdout_keeps_the_independent_reconciliation_hold(self):
+        args = self.prepare()
+        self.docker.exit_codes['start'] = 1
+        with self.assertRaises(ValueError):
+            self.actor().apply(*args)
+        with self.assertRaises(ValueError):
+            self.actor().apply(*args)
+        self.assertEqual(self.docker.starts, ['2' * 64])
         self.assertEqual(self.docker.removals, [])
         self.assertIsNotNone(self.guard.read())
         self.assertFalse((self.namespace / provision.RECEIPTS).exists())

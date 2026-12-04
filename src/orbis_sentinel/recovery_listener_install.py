@@ -24,7 +24,7 @@ from .recovery_config import RecoveryConfig, builtin_effective_profile
 from .recovery_https_edge import LOCAL_INGRESS, LOCAL_UPSTREAM_PORT, TAILSCALE_INGRESS, loopback_ingress
 from .recovery_sessions import _LISTENER_SETUP_STORE as STORE_BINDING
 from .recovery_worker import validate_capability
-from .recovery_worker_provision import WorkerProvision, _read, _subdirectory, require_retained_worker
+from .recovery_worker_provision import WorkerProvision, _docker_output, _read, _subdirectory, require_retained_worker
 from .writer_journal import mount_id, seal
 
 OPERATIONS = 'recovery-listener-install-operations'
@@ -437,7 +437,7 @@ def _worker_review(plan):
 
 def _proxy_stopped(docker, scope):
     """Use a positively identified stopped stock proxy and verify no running maintenance responder."""
-    proxy = decode(docker.run(['inspect', '--format', '{{json .}}', 'runtipi-reverse-proxy'], limit=2 * 1024 * 1024))
+    proxy = decode(_docker_output(docker, ['inspect', '--format', '{{json .}}', 'runtipi-reverse-proxy'], limit=2 * 1024 * 1024))
     labels = proxy['Config'].get('Labels') or {}
     state = proxy['State']
     if (not hash_value(proxy['Id']) or proxy['Name'] != '/runtipi-reverse-proxy'
@@ -446,7 +446,7 @@ def _proxy_stopped(docker, scope):
             or labels.get('com.docker.compose.project.working_dir') != scope['root']
             or any(state[key] is not False for key in ('Running', 'Paused', 'Restarting', 'Dead'))
             or type(state['Pid']) is not int or state['Pid'] != 0 or state['Status'] not in ('created', 'exited')
-            or docker.run(['ps', '--no-trunc', '--filter', 'label=io.orbis.restore.role=responder',
+            or _docker_output(docker, ['ps', '--no-trunc', '--filter', 'label=io.orbis.restore.role=responder',
                            '--format', '{{.ID}}'], limit=4096).strip()):
         fail()
     return proxy['Id']

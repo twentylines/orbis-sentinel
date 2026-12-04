@@ -66,8 +66,15 @@ def _profile_sha(image):
     return digest(encoded(_capability_command(_anchor_name(image), image, '0' * 64, anchor=True)))
 
 
+def _docker_output(docker, arguments, **options):
+    code, output = docker.run(arguments, **options)
+    if type(code) is not int or code != 0 or type(output) is not bytes:
+        fail()
+    return output
+
+
 def _image_facts(docker, image):
-    value = decode(docker.run(['image', 'inspect', '--format', '{{json .}}', image], limit=2 * 1024 * 1024))
+    value = decode(_docker_output(docker, ['image', 'inspect', '--format', '{{json .}}', image], limit=2 * 1024 * 1024))
     config = value['Config']
     labels = config.get('Labels') or {}
     if (value['Id'] != image or config.get('Volumes') not in (None, {})
@@ -80,14 +87,14 @@ def _image_facts(docker, image):
 
 
 def _find(docker, selector):
-    lines = docker.run(['ps', '-a', '--no-trunc', '--filter', selector, '--format', '{{.ID}}']).decode('ascii').splitlines()
+    lines = _docker_output(docker, ['ps', '-a', '--no-trunc', '--filter', selector, '--format', '{{.ID}}']).decode('ascii').splitlines()
     if len(lines) > 1 or any(not hash_value(item) for item in lines):
         fail()
     return lines[0] if lines else None
 
 
 def _inspect_child(docker, identity, name, image, owner, *, anchor, state):
-    value = decode(docker.run(['inspect', '--format', '{{json .}}', identity], limit=2 * 1024 * 1024))
+    value = decode(_docker_output(docker, ['inspect', '--format', '{{json .}}', identity], limit=2 * 1024 * 1024))
     config, host, observed = (value[key] for key in ('Config', 'HostConfig', 'State'))
     labels = config.get('Labels') or {}
     if (not hash_value(identity) or value['Id'] != identity or value['Name'] != '/' + name or value['Image'] != image
@@ -459,7 +466,7 @@ class WorkerProvision:
                 if existing is not None:
                     fail()
                 advance(creating)
-                identity = docker.run(_capability_command(name, image, nonce, anchor=anchor)).decode('ascii').strip()
+                identity = _docker_output(docker, _capability_command(name, image, nonce, anchor=anchor)).decode('ascii').strip()
                 if not hash_value(identity) or _find(docker, 'name=^/' + name + '$') != identity:
                     fail()
                 return identity
@@ -479,7 +486,7 @@ class WorkerProvision:
         if record['phase'] == 'probe-known':
             _inspect_child(docker, record['probeId'], probe, image, nonce, anchor=False, state='created')
             advance('probe-running')
-            output = docker.run(['start', '--attach', '--interactive', record['probeId']], timeout=15)
+            output = _docker_output(docker, ['start', '--attach', '--interactive', record['probeId']], timeout=15)
             _inspect_child(docker, record['probeId'], probe, image, nonce, anchor=False, state='exited')
             record = advance('probe-verified', capability=validate_capability(decode(output)))
         if record['phase'] == 'probe-running':
@@ -492,7 +499,7 @@ class WorkerProvision:
                 if owned != record['probeId'] or _find(docker, 'name=^/' + probe + '$') != owned:
                     fail()
                 _inspect_child(docker, owned, probe, image, nonce, anchor=False, state='exited')
-                docker.run(['rm', owned])
+                _docker_output(docker, ['rm', owned])
             _missing_probe(docker, record)
             record = advance('probe-clean')
         return record

@@ -218,9 +218,9 @@ class ListenerInstallTests(unittest.TestCase):
 
         def docker(arguments, **kwargs):
             if arguments[0] == 'inspect' and arguments[-1] == 'runtipi-reverse-proxy':
-                return encoded(self.proxy)
+                return p.docker.exit_codes.get("inspect-proxy", 0), encoded(self.proxy)
             if 'label=io.orbis.restore.role=responder' in arguments:
-                return b'active\n' if self.responder else b''
+                return p.docker.exit_codes.get('ps-responder', 0), b'active\n' if self.responder else b''
             return original(arguments, **kwargs)
 
         p.docker.run = docker
@@ -2098,6 +2098,18 @@ class ListenerInstallTests(unittest.TestCase):
         self.assertEqual((journal/'proof-1'/'arm.json').read_bytes(),first_arm)
         self.assertFalse((journal/'proof-1'/'proof.json').exists())
         self.assertEqual(actions.count(('restart',recovery_https_install.SERVICE)),1)
+
+    def test_failed_proxy_inspect_or_responder_list_cannot_verify_stop(self):
+        docker = self.provision.docker
+        self.assertEqual(listener._proxy_stopped(docker, self.provision.plan['scope']), self.proxy['Id'])
+        for command in ('inspect-proxy', 'ps-responder'):
+            with self.subTest(command=command):
+                docker.exit_codes[command] = 1
+                try:
+                    with self.assertRaises(ValueError):
+                        listener._proxy_stopped(docker, self.provision.plan['scope'])
+                finally:
+                    del docker.exit_codes[command]
 
     def test_review_refuses_crossed_worker_receipt_and_live_stock_ingress(self):
         params = self.prepare_source()
