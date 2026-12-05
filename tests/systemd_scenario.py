@@ -136,6 +136,53 @@ else:
             assert observed['pins'] >= planned['expectedFiles'] > 64
 
 
+def secondary_accept_yes_socket(systemd, directory):
+    """Let the isolated manager supply a genuine accepted IPv4 socket to the adapter."""
+    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as unused:
+        unused.bind(('127.0.0.1',0))
+        port = unused.getsockname()[1]
+    service = 'orbis-qualification-secondary-accepted'
+    probe = BASE/'accepted-secondary-socket.py'
+    script = '''from pathlib import Path
+import sys
+sys.path.insert(0,str(Path(sys.argv[1])/'src'))
+from orbis_sentinel import recovery_tailscale as tailscale
+with tailscale.inherited_connection(native_accept=True) as connection:
+    tailscale._relay_tuple(connection,int(sys.argv[2]))
+    connection.sendall(b'accepted-native-connection')
+'''
+    paths = {
+        probe: script,
+        activation.UNITS/(service+'.socket'):
+            f'[Socket]\nListenStream=127.0.0.1:{port}\nAccept=yes\nFileDescriptorName=recovery-tailscale-connection\n',
+        activation.UNITS/(service+'@.service'):
+            f'[Unit]\nCollectMode=inactive-or-failed\n[Service]\nExecStart=/usr/bin/python3 -I -B {probe} {directory} {port}\n',
+    }
+    started = False
+    created = []
+    try:
+        for path, body in paths.items():
+            with path.open('x') as output:
+                output.write(body)
+            created.append(path)
+        systemd.run('daemon-reload')
+        systemd.run('start',service+'.socket')
+        started = True
+        with socket.create_connection(('127.0.0.1',port),timeout=10) as connection:
+            result = bytearray()
+            while chunk := connection.recv(64):
+                result.extend(chunk)
+                assert len(result) <= 64
+            assert result == b'accepted-native-connection', 'systemd accepted socket was not delivered to the native adapter'
+    finally:
+        if started:
+            systemd.run('stop',service+'.socket')
+        for path in created:
+            assert path.is_file() and path.read_text() == paths[path]
+            path.unlink()
+        systemd.run('daemon-reload')
+
+
 def signed_lease_roundtrip(old, new):
     """A real parent lock spans separate verified activation/return children."""
     original = (activation.STATE / 'installed.json').read_bytes()
@@ -602,6 +649,7 @@ def main():
     activation._ready(systemd, new['version'])
     current_directory = activation.ROOT / 'releases' / new['version']
     secondary_broker_capacity(current_directory, new)
+    secondary_accept_yes_socket(systemd, current_directory)
     current_files = snapshot(current_directory)
     adapter = subprocess.run([sys.executable, '-I', '-B', str(BASE / 'orbis-sentinel-install.py'),
         '--state-dir', str(BASE / 'orbis-state')], capture_output=True, timeout=300,
@@ -675,7 +723,8 @@ def main():
                   'managed-independent-progress-profile-loaded', 'signed-collector-retry-preserves-independent-progress',
                   'independent-progress-with-stalled-host', 'unreviewed-independent-profile-change-refused',
                   'independent-progress-clears-after-supervisor-stop',
-                  'secondary-proof-broker-retained-descriptor-capacity', 'supervisor-stop'],
+                  'secondary-proof-broker-retained-descriptor-capacity', 'secondary-relay-native-accept-yes-socket',
+                  'supervisor-stop'],
         'oldVersion': old['version'], 'newVersion': new['version'],
         'orbisAdapterSource': '9e8f9f5bce1a7e8a3a7ee1d0070dbcd20228684f',
         'publisherVerification': 'real', 'systemd': 'real', 'healthFaultOnly': 'explicit injection',

@@ -21,6 +21,18 @@ class SecondaryEdgeHttpTests(unittest.TestCase):
     config = {'origin': origin, 'bind': primary.TAILSCALE_BIND, 'upstreamPort': 19444}
     token = 'a' * 43
 
+    def test_native_secondary_relay_selects_the_per_connection_adapter(self):
+        connection, local, package, verify = Mock(), Mock(), Mock(), Mock()
+        with (patch.object(relay.tailscale, 'inherited_connection', return_value=nullcontext(connection)) as inherited,
+              patch.object(relay, 'hold_configured_secondary_package', return_value=nullcontext((local,package,verify))),
+              patch.object(relay, 'admit_secondary', return_value=9443) as admission,
+              patch.object(relay.tailscale, 'relay') as forward):
+            self.assertEqual(relay.run_secondary_relay(), 0)
+            inherited.assert_called_once_with(native_accept=True)
+            admission.assert_called_once_with(connection,package=package,verify_package=verify,
+                                              inspect_primary=local.inspect_local_startup_owner)
+            forward.assert_called_once_with(connection,9443)
+
     def test_native_commands_dispatch_only_their_fixed_socket_modes(self):
         with (patch.object(secondary, 'run_secondary_edge', return_value=0) as edge,
               patch.object(startup, 'run_startup_proof_broker', return_value=0) as broker,

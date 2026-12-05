@@ -472,6 +472,28 @@ class TailnetTransportTests(TestCase):
 
 
 class TailnetAdmissionTests(TestCase):
+    def test_native_per_connection_adapter_requires_the_exact_systemd_descriptor_name(self):
+        inherited = {'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1', 'LISTEN_FDNAMES': 'connection'}
+        with (mock.patch.dict(os.environ, inherited, clear=True),
+              mock.patch.object(tailscale.os, 'set_inheritable') as inheritable,
+              mock.patch.object(tailscale.socket, 'socket') as socket_factory):
+            with self.assertRaises(ValueError):
+                with tailscale.inherited_connection():
+                    self.fail('generic adapter accepted the native descriptor')
+            with tailscale.inherited_connection(native_accept=True) as connection:
+                self.assertIs(connection, socket_factory.return_value.__enter__.return_value)
+                self.assertTrue(set(inherited).isdisjoint(os.environ))
+            inheritable.assert_called_once_with(3, False)
+            socket_factory.assert_called_once_with(fileno=3)
+
+        for change in ({'LISTEN_PID':'0'}, {'LISTEN_FDS':'2'}, {'LISTEN_FDNAMES':tailscale.RELAY_FD_NAME},
+                       {'LISTEN_FDNAMES':'connection:unknown'}):
+            with (self.subTest(change=change), mock.patch.dict(os.environ, inherited | change, clear=True),
+                  mock.patch.object(tailscale.socket, 'socket') as opened):
+                with self.assertRaises(ValueError), tailscale.inherited_connection(native_accept=True):
+                    self.fail('invalid accepted descriptor reached the relay')
+                opened.assert_not_called()
+
     def test_renewed_transport_still_requires_the_current_relay_and_peer_admission(self):
         config = gated_configuration(9445)
         profile = {'bind': tailscale.FALLBACK_LOOPBACK, 'origin': f'https://{HOST}:{PORT}', 'upstreamPort': 9444}

@@ -524,9 +524,11 @@ def _authorize_connection(connection, daemon, config, origin):
 
 
 @contextmanager
-def inherited_connection():
+def inherited_connection(*, native_accept=False):
+    # systemd labels the accepted connection for each Accept=yes instance.
+    expected_name = 'connection' if native_accept else RELAY_FD_NAME
     if (os.environ.get('LISTEN_PID') != str(os.getpid()) or os.environ.get('LISTEN_FDS') != '1'
-            or os.environ.get('LISTEN_FDNAMES') != RELAY_FD_NAME):
+            or os.environ.get('LISTEN_FDNAMES') != expected_name):
         _refuse('Supply the dedicated systemd-accepted Tailscale recovery socket.')
     for name in ('LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES'):
         os.environ.pop(name)

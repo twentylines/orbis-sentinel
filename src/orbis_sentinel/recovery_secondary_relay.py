@@ -85,7 +85,7 @@ def admit_secondary(connection, *, package, verify_package, inspect_primary, sys
 def run_secondary_relay():
     """Relay bytes only after fixed installed inputs independently authorize the native peer."""
     try:
-        with tailscale.inherited_connection() as connection:
+        with tailscale.inherited_connection(native_accept=True) as connection:
             with hold_configured_secondary_package() as (local, package, verify):
                 port = admit_secondary(connection, package=package, verify_package=verify,
                                        inspect_primary=local.inspect_local_startup_owner)
