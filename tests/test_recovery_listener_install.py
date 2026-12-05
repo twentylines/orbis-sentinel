@@ -1054,6 +1054,28 @@ class ListenerInstallTests(unittest.TestCase):
         self.actor.prepare_backend(*arguments)
         return arguments,journal,plan,boot,actions
 
+    def test_builtin_start_waits_for_the_control_sockets_after_systemd_reports_active(self):
+        arguments, journal, _, _, _ = self.paired_fixture(local=True)
+        start = self.start_owner
+        observe = self.observe_running
+
+        def start_async():
+            self.started = True
+            launch = threading.Timer(0.4, start)
+            self.addCleanup(launch.join)
+            launch.start()
+
+        def observe_ready(*args, **kwargs):
+            if not all((self.recovery / name).is_socket() for name in ('bootstrap-control.sock', 'control.sock')):
+                raise ValueError('Recovery service is active but its control sockets are still opening')
+            return observe(*args, **kwargs)
+
+        with (mock.patch.object(self, 'start_owner', side_effect=start_async),
+              mock.patch.object(self, 'observe_running', side_effect=observe_ready)):
+            self.assertEqual(self.actor.apply_builtin(*arguments)['phase'], 'listener-verified')
+        self.assertEqual(decode((journal / 'intent.json').read_bytes())['phase'], 'complete')
+        self.assertEqual(self.systemd_commands.count('start'), 1)
+
     def test_retained_v4_localhost_reaches_the_same_root_worker_over_both_tls_legs(self):
         arguments, journal, plan, _boot, actions = self.paired_fixture(local=True)
         self.assertEqual(plan['scope']['origin'], 'https://localhost:9443')

@@ -837,6 +837,9 @@ class ListenerInstall:
                     _service_run(product,('start',product.UNIT))
                 elif current != 'active':
                     fail()
+                # systemd reports Type=simple active before the protected
+                # listener creates its control sockets and setup reservation.
+                _wait_for_control_sockets(fixed)
             recovery, check_recovery = resources.enter_context(admission.supervisor.bootstrap_recovery(
                 plan['scope']['origin'],plan['main'],plan['runtime'],modules,builtin_marker_sha=plan['markerSha256']))
             _recovery_binding(plan,recovery)
@@ -1051,9 +1054,7 @@ class ListenerInstall:
                     return {'phase': 'listener-verified', 'operationId': op, 'receiptSha256': digest(result_body)}
 
 
-def _root_probe_client(plan, observed, check):
-    from .bootstrap_control import RootBootstrapControlClient
-    from .writer_control import WriterControlClient
+def _wait_for_control_sockets(check):
     deadline = time.monotonic() + 5
     path = floor.RECOVERY_ROOT / 'bootstrap-control.sock'
     broker = floor.RECOVERY_ROOT / 'control.sock'
@@ -1063,6 +1064,14 @@ def _root_probe_client(plan, observed, check):
             fail()
         time.sleep(0.05)
     check()
+    return path, broker
+
+
+def _root_probe_client(plan, observed, check):
+    from .bootstrap_control import RootBootstrapControlClient
+    from .writer_control import WriterControlClient
+
+    path, broker = _wait_for_control_sockets(check)
     capability = WriterControlClient(str(broker), timeout=8).call('operator-capability', {})
     if digest(encoded(validate_capability(capability))) != plan['workerCapabilitySha256']:
         fail()
