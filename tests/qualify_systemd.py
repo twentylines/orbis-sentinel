@@ -86,7 +86,8 @@ def main():
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
         if result.returncode:
             lines = log.read_text(errors='replace').splitlines()
-            print('\n'.join(lines[-16:]), file=sys.stderr)
+            tail = 96 if args.native_renewal else 16
+            print('\n'.join(line[:320] for line in lines[-tail:]), file=sys.stderr)
             raise RuntimeError('Native qualification command failed: ' + str(number))
         return log.read_text() if capture else ''
 

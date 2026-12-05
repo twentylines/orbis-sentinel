@@ -31,7 +31,9 @@ class Manager:
     def state(self, name):
         if name not in self.loaded:
             return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'FragmentPath': '', 'DropInPaths': ''}
-        return {**self.profile['expected'][name], 'ActiveState': 'active' if name in self.running else 'inactive'}
+        running = name in self.running
+        return {**self.profile['expected'][name], 'ActiveState': 'active' if running else 'inactive',
+                'SubState': 'running' if running else 'dead', 'Result': 'success'}
 
     def show(self, name, fields):
         state = self.state(name)
@@ -96,6 +98,34 @@ class HealthNativeTests(unittest.TestCase):
         self.assert_clean()
         self.assertIn(('stop', units.SOCKET), self.manager.events)
         self.assertIn(('stop', units.HEALTH_SERVICE), self.manager.events)
+
+    def test_failed_owned_stop_retains_original_exchange_error_and_both_states(self):
+        earlier = RuntimeError('first exchange refusal')
+        first_stop = self.manager.stop
+
+        def stop(name):
+            first_stop(name)
+            self.manager.running.add(name)
+
+        with (patch.object(self.manager, 'stop', side_effect=stop),
+              self.assertRaisesRegex(ValueError, 'active/running/success -> active/running/success') as error):
+            with self.hold():
+                raise earlier
+        self.assertIs(error.exception.__cause__, earlier)
+        self.assertIn(units.SOCKET, str(error.exception))
+        self.assertEqual({path.name for path in self.directory.iterdir()}, {units.HEALTH_SERVICE, units.SOCKET})
+
+    def test_unavailable_diagnostic_state_does_not_block_owned_cleanup(self):
+        inspect = self.manager.show
+
+        def show(name, fields):
+            if fields == ('SubState', 'Result'):
+                raise OSError('diagnostic lookup refused')
+            return inspect(name, fields)
+
+        with patch.object(self.manager, 'show', side_effect=show), self.hold():
+            pass
+        self.assert_clean()
 
     def test_vacancy_and_foreign_publication_race_preserve_exact_foreign_bytes(self):
         foreign = self.directory / units.HEALTH_SERVICE

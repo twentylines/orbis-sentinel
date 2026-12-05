@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, closing
 import os
 from pathlib import Path
+import re
 
 from . import host_source_publication as publisher, recovery_https_install as retained
 from . import recovery_secondary_health_owner as authority, recovery_secondary_health_units as units
@@ -16,6 +17,16 @@ class HealthSystem(SecondaryNativeSystem):
     @staticmethod
     def show(name, fields):
         return retained.EdgeSystem._show(name, fields)
+
+
+def _state_description(system, name, active):
+    try:
+        detail = system.show(name, ('SubState', 'Result'))
+        values = active, detail['SubState'], detail['Result']
+    except Exception:
+        values = active, '', ''
+    return '/'.join(value if type(value) is str and re.fullmatch(r'[a-z-]{1,32}', value) else 'unknown'
+                    for value in values)
 
 
 def _owned_path(parent, name, fd, stamp, body, *, foreign_ok=False):
@@ -65,6 +76,7 @@ def _manage_health_units(package, review, review_sha256, verify_package, verify_
                     or any(publisher._exists(parent, child) for child in (name, '.' + name + '.pending'))):
                 fail()
         manager_seen = False
+        exchange_error = None
         try:
             for name in order:
                 verify()
@@ -97,6 +109,9 @@ def _manage_health_units(package, review, review_sha256, verify_package, verify_
                     verify_units()
                     system.start(name)
                 yield
+        except BaseException as error:
+            exchange_error = error
+            raise
         finally:
             pins.verify()
             if owned:
@@ -108,13 +123,18 @@ def _manage_health_units(package, review, review_sha256, verify_package, verify_
                         current = system.state(name)
                         if current['ActiveState'] == 'inactive':
                             continue
+                        initial = _state_description(system, name, current['ActiveState'])
                         if (paths.get(name) != name or current['LoadState'] != 'loaded' or current['DropInPaths']
                                 or current['FragmentPath'] != str(names[name])
                                 or _owned_path(parent, name, *owned[name]) != name):
                             fail()
                         system.stop(name)
-                        if system.state(name)['ActiveState'] != 'inactive':
-                            fail()
+                        stopped = system.state(name)
+                        if stopped['ActiveState'] != 'inactive':
+                            final = _state_description(system, name, stopped['ActiveState'])
+                            message = (f'Transient health unit {name} did not stop '
+                                       f'({initial} -> {final}).')
+                            raise ValueError(message) from exchange_error
                 for name, path in paths.items():
                     pins.verify()
                     if _owned_path(parent, name, *owned[name], foreign_ok=not manager_seen) != path:

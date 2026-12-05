@@ -7,12 +7,15 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import traceback
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 
@@ -106,12 +109,13 @@ def verify_native_health_release(base, directory, record, systemd, activation):
     sys.path.insert(0, str(directory / 'src'))
     from orbis_sentinel import recovery_secondary_health_channel as channel
     from orbis_sentinel import recovery_secondary_health_entry as entry
+    from orbis_sentinel import recovery_secondary_health_native as native
     from orbis_sentinel import recovery_secondary_health_units as units
     from orbis_sentinel import recovery_secondary_units as templates
     from orbis_sentinel import recovery_https_install as retained
     from orbis_sentinel import recovery_gateway
     from orbis_sentinel.recovery_https_edge import TAILSCALE_BIND
-    from orbis_sentinel.recovery_secondary_health_native import HealthSystem, hold_health_worker
+    from orbis_sentinel.recovery_secondary_health_native import hold_health_worker
     from orbis_sentinel.recovery_secondary_https_namespace import NAME, namespace
     from orbis_sentinel.recovery_secondary_promotion import Deployment, PromotionReview
     from orbis_sentinel.recovery_secondary_tls_health import SecondaryTlsHealthIdentity, health_port
@@ -131,7 +135,7 @@ def verify_native_health_release(base, directory, record, systemd, activation):
     watched.update({templates_root / name: stamp(templates_root / name) for name in templates.PRIMARY_TEMPLATES})
     package = {'launcher': str(launcher), 'binding': {'packageSha256': record['sha256']},
                'units': {name: (templates_root / name).read_bytes() for name in templates.PRIMARY_TEMPLATES}}
-    system = HealthSystem()
+    system = native.HealthSystem()
     collector = systemd.inspect('orbis-sentinel.service')
 
     def verify_package():
@@ -189,6 +193,8 @@ def verify_native_health_release(base, directory, record, systemd, activation):
                 write_new(path, contents)
                 material_custody[path] = stamp(path)
             for revoke in (False, True):
+                stage = 'revoked-probe' if revoke else 'positive-probe'
+                print('Native renewal case: ' + stage, file=sys.stderr, flush=True)
                 allowed = True
                 peer_matched = False
                 observed = []
@@ -207,8 +213,31 @@ def verify_native_health_release(base, directory, record, systemd, activation):
                             assert actual == candidate.certificate_sha256 and secured.version() in ('TLSv1.2', 'TLSv1.3')
                             observed.append(True)
 
-                with hold_health_worker(package, review, review_sha256, verify_package, live_phase) as (
-                        hold_process, verify_endpoint, exchange):
+                manage = native._manage_health_units
+
+                @contextmanager
+                def trace_exchange(*arguments):
+                    with manage(*arguments):
+                        try:
+                            yield
+                        except (OSError, TypeError, ValueError, RuntimeError, AssertionError) as error:
+                            frames = ''.join(traceback.format_exception(error, limit=12, chain=False))
+                            tail = '\n'.join(line[:320] for line in frames.splitlines()[-40:])
+                            print(f'Original exchange exception ({stage})\n{tail}', file=sys.stderr, flush=True)
+                            fields = ('Result', 'ExecMainCode', 'ExecMainStatus')
+                            try:
+                                status = system.show(units.HEALTH_SERVICE, fields)
+                                report = {field: value if re.fullmatch(r'[a-z0-9-]{1,32}', value) else 'unknown'
+                                          for field, value in status.items() if field in fields}
+                            except Exception:
+                                report = {'readable': False}
+                            print(json.dumps({'case': stage, 'workerExit': report}, sort_keys=True),
+                                  file=sys.stderr, flush=True)
+                            raise
+
+                with (patch.object(native, '_manage_health_units', trace_exchange),
+                      hold_health_worker(package, review, review_sha256, verify_package, live_phase) as (
+                        hold_process, verify_endpoint, exchange)):
                     @contextmanager
                     def authority(peer):
                         nonlocal allowed, peer_matched
