@@ -169,11 +169,14 @@ def _record_listener(listener):
     return host, port, info.st_ino
 
 
-def _record_credentials(descriptor):
+def _record_credentials(descriptor, mark=lambda _: None):
+    mark('credential-inventory')
     identity = _directory(descriptor)
+    mark('credential-canonical-path')
     if (os.path.realpath(CREDENTIALS) != CREDENTIALS
             or identity != seal(os.stat(CREDENTIALS, follow_symlinks=False))):
         fail()
+    mark('credential-fdinfo')
     return identity, mount_id(descriptor)
 
 
@@ -183,10 +186,10 @@ def _run(stage, root_pid, gid, mark=lambda _: None):
         listener = held.enter_context(socket.socket(fileno=3))
         os.set_inheritable(listener.fileno(), False)
         listen_id = _record_listener(listener)
-        mark('credential-mount')
+        mark('credential-open')
         credentials = os.open(CREDENTIALS, _DIR_OPEN)
         held.callback(os.close, credentials)
-        credential_id = _record_credentials(credentials)
+        credential_id = _record_credentials(credentials, mark)
         mark('authority-mount')
         directory = held.enter_context(_authority_directory())
         mark('authority-identity')

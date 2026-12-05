@@ -106,6 +106,14 @@ def verify_native_health_release(base, directory, record, systemd, activation):
     assert sys.platform == 'linux' and os.getuid() == os.getgid() == os.geteuid() == os.getegid() == 0
     assert os.uname().nodename == 'sentinel-qualification' and base == Path('/opt/sentinel-qualification')
     assert Path('/proc/1/comm').read_text().strip() == 'systemd' and Path('/run/systemd/private').is_socket()
+    try:
+        result = subprocess.run(['/usr/bin/systemctl', '--version'], capture_output=True, text=True,
+                                errors='replace', timeout=3, check=False)
+        version = result.stdout.partition('\n')[0]
+        if result.returncode == 0 and re.fullmatch(r'systemd [0-9]{2,4} \([a-zA-Z0-9.+:~-]{1,64}\)', version):
+            print('Native renewal fixture manager: ' + version, file=sys.stderr, flush=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
     sys.path.insert(0, str(directory / 'src'))
     from orbis_sentinel import recovery_secondary_health_channel as channel
     from orbis_sentinel import recovery_secondary_health_entry as entry

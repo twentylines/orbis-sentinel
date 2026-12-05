@@ -42,6 +42,35 @@ class HealthEntryTests(unittest.TestCase):
             self.assertEqual(entry.run([entry.MODE, STAGE, str(ROOT)]), 1)
         self.assertEqual(output.getvalue(), 'Native health worker refused at activation-environment (EACCES).\n')
 
+    def test_credential_diagnostic_distinguishes_missing_store_inventory_path_and_fdinfo(self):
+        listener = Mock()
+        listener.__enter__ = Mock(return_value=listener)
+        listener.__exit__ = Mock(return_value=False)
+        listener.fileno.return_value = 3
+        identity = object()
+        private_error = FileNotFoundError(errno.ENOENT, 'private-value')
+        for step, stage in (
+                ('open', 'credential-open'), ('inventory', 'credential-inventory'),
+                ('stat', 'credential-canonical-path'), ('fdinfo', 'credential-fdinfo')):
+            system = Mock()
+            system.getpid.return_value = PID
+            system.open.return_value = 37
+            system.path.realpath.return_value = entry.CREDENTIALS
+            with (self.subTest(step=step), patch.object(entry, 'os', system),
+                  patch.object(entry.socket, 'socket', return_value=listener),
+                  patch.object(entry, '_activation_environment', return_value=DYNAMIC_ID),
+                  patch.object(entry, '_record_listener'),
+                  patch.object(entry, '_directory', return_value=identity) as inventory,
+                  patch.object(entry, 'seal', return_value=identity),
+                  patch.object(entry, 'mount_id', return_value=11) as fdinfo,
+                  patch.object(entry, '_authority_directory') as authority,
+                  redirect_stderr(StringIO()) as output):
+                operation = {'open': system.open, 'inventory': inventory, 'stat': system.stat, 'fdinfo': fdinfo}
+                operation[step].side_effect = private_error
+                self.assertEqual(entry.run([entry.MODE, STAGE, str(ROOT)]), 1)
+                authority.assert_not_called()
+                self.assertEqual(output.getvalue(), f'Native health worker refused at {stage} (ENOENT).\n')
+
     def test_labeled_requests_with_extra_options_do_not_reach_ordinary_parser(self):
         attempts = ([entry.MODE + '=' + STAGE, str(ROOT)], [entry.MODE, STAGE, str(ROOT), '--systemd-socket'],
                     ['--recovery-secondary-https-edge', entry.MODE, STAGE, str(ROOT)],
