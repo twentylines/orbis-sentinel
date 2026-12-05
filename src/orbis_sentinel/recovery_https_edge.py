@@ -24,6 +24,7 @@ PROFILE = 'orbis.sentinel-recovery-https-edge.v1'
 FD_NAME = 'recovery-https'
 PRINCIPAL = 'orbis-sentinel-https'
 SECONDARY_PRINCIPAL = 'orbis-sentinel-secondary-https'
+HEALTH_PRINCIPAL = 'orbis-sentinel-secondary-check'
 BACKEND_NAME = 'sentinel-loopback.invalid'
 TRUST_FILES = ('edge-profile', 'edge-chain', 'edge-key')
 BACKEND_FILES = ('backend-profile','backend-ca','backend-client','backend-client-key')
@@ -528,7 +529,7 @@ def server_context(chain, key, hostname):
 
 
 def dynamic_identity(uid, gid, *, principal=PRINCIPAL):
-    if type(principal) is not str or principal not in (PRINCIPAL, SECONDARY_PRINCIPAL):
+    if type(principal) is not str or principal not in (PRINCIPAL, SECONDARY_PRINCIPAL, HEALTH_PRINCIPAL):
         fail()
     if not all(61184 <= number <= 65519 for number in (uid, gid)):
         fail()

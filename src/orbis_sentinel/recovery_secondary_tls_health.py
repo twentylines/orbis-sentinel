@@ -16,7 +16,7 @@ from .bootstrap_source import digest, fail, hash_value, mount_id, seal
 from .recovery_secondary_credentials import _inventory, _private_access
 
 
-HEALTH_SERVICE = 'orbis-sentinel-secondary-check.service'
+HEALTH_SERVICE = edge.HEALTH_PRINCIPAL + '.service'
 HEALTH_DESCRIPTOR = 'recovery-secondary-tls-health'
 HEALTH_PORT = 46391
 _CREDENTIALS = {'secondary-edge-chain': retained.MAX_CHAIN, 'secondary-edge-key': retained.MAX_KEY}

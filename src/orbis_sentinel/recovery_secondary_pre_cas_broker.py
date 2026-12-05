@@ -19,13 +19,12 @@ from .recovery_secondary_promotion import (
 )
 from .recovery_secondary_successor import hold_approved_successor
 from .recovery_secondary_tls_health import HEALTH_SERVICE, SecondaryTlsHealthIdentity, health_port
-from .recovery_https_edge import TAILSCALE_BIND
+from .recovery_https_edge import HEALTH_PRINCIPAL, TAILSCALE_BIND
 from .recovery_https_install import EdgeSystem, boot_identity
 from .recovery_tailscale_units import LAUNCHER
 from .recovery_worker_provision import _subdirectory
 
 
-HEALTH_PRINCIPAL = HEALTH_SERVICE.removesuffix('.service')
 HEALTH_PROFILE = {'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running', 'ControlPID': '0',
                   'NeedDaemonReload': 'no', 'User': HEALTH_PRINCIPAL, 'Group': HEALTH_PRINCIPAL,
                   'DynamicUser': 'yes', 'NoNewPrivileges': 'yes', 'CapabilityBoundingSet': '',

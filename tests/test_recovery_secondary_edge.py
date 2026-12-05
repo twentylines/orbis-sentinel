@@ -1,5 +1,5 @@
 from contextlib import nullcontext, redirect_stderr
-from io import StringIO
+from io import BytesIO, StringIO
 import socket
 import time
 from types import SimpleNamespace
@@ -14,6 +14,7 @@ from orbis_sentinel import recovery_secondary_relay as relay
 from orbis_sentinel import recovery_secondary_startup as startup, runtime
 from orbis_sentinel.recovery_secondary_https_namespace import NAME, namespace
 from orbis_sentinel.recovery_secondary_proof import hold_broker_activation
+from orbis_sentinel.recovery_secondary_tls_health import HEALTH_SERVICE
 
 
 class SecondaryEdgeHttpTests(unittest.TestCase):
@@ -132,6 +133,24 @@ class SecondaryEdgeHttpTests(unittest.TestCase):
             primary.dynamic_identity(61184, 61185)
             with self.assertRaises(ValueError):
                 primary.dynamic_identity(61184, 61185, principal=primary.SECONDARY_PRINCIPAL)
+
+    def test_signed_health_worker_passes_only_the_exact_dynamic_identity(self):
+        principal = HEALTH_SERVICE.removesuffix('.service')
+        with patch.object(primary, 'open', mock_open(read_data=b''), create=True):
+            primary.dynamic_identity(61184, 61184, principal=principal)
+            with self.assertRaises(ValueError):
+                primary.dynamic_identity(61183, 61184, principal=principal)
+            with self.assertRaises(ValueError):
+                primary.dynamic_identity(61184, 61184, principal=principal + '-other')
+
+        for path, row in (('/etc/passwd', f'{principal}:x:1001:1001::/nonexistent:/usr/sbin/nologin\n'),
+                          ('/etc/passwd', 'other-user:x:61184:1001::/nonexistent:/usr/sbin/nologin\n'),
+                          ('/etc/group', 'other-group:x:61184:\n')):
+            with (self.subTest(path=path, row=row),
+                  patch.object(primary, 'open', side_effect=lambda name, mode:
+                               BytesIO(row.encode() if name == path else b''), create=True),
+                  self.assertRaises(ValueError)):
+                primary.dynamic_identity(61184, 61184, principal=principal)
 
     def test_forwarding_refuses_pending_backend_primary_endpoint_and_unreviewed_route(self):
         route = primary.API + '/session'
