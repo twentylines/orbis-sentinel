@@ -33,6 +33,16 @@ class SecondaryEdgeHttpTests(unittest.TestCase):
                                               inspect_primary=local.inspect_local_startup_owner)
             forward.assert_called_once_with(connection,9443)
 
+    def test_unavailable_current_native_peer_status_is_redacted_and_never_relays(self):
+        output = StringIO()
+        with (patch.object(relay.tailscale, 'inherited_connection', return_value=nullcontext(Mock())),
+              patch.object(relay, 'hold_configured_secondary_package', return_value=nullcontext((Mock(), Mock(), Mock()))),
+              patch.object(relay, 'admit_secondary', side_effect=relay.tailscale.CurrentPeerStatusUnavailable('private')),
+              patch.object(relay.tailscale, 'relay') as forward, redirect_stderr(output)):
+            self.assertEqual(relay.run_secondary_relay(), 1)
+            forward.assert_not_called()
+        self.assertEqual(output.getvalue(), 'Tailscale recovery could not read the bounded current peer status.\n')
+
     def test_native_commands_dispatch_only_their_fixed_socket_modes(self):
         with (patch.object(secondary, 'run_secondary_edge', return_value=0) as edge,
               patch.object(startup, 'run_startup_proof_broker', return_value=0) as broker,

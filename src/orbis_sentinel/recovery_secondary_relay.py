@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import subprocess
+import sys
 from urllib.parse import urlsplit
 
 from . import recovery_https_install as retained, recovery_tailscale as tailscale
@@ -78,7 +79,7 @@ def admit_secondary(connection, *, package, verify_package, inspect_primary, sys
             if staged.origin != admission.origin or staged.certificate_sha256 != launch['publicCertificateSha256']:
                 fail()
             origin = urlsplit(staged.origin)
-            tailscale._authorize_connection(connection, daemon, config, origin)
+            tailscale._authorize_connection(connection, daemon, config, origin, native_secondary=True)
             process.verify()
             return origin.port
 
@@ -92,5 +93,8 @@ def run_secondary_relay():
                                        inspect_primary=local.inspect_local_startup_owner)
             tailscale.relay(connection, port)
         return 0
+    except tailscale.CurrentPeerStatusUnavailable:
+        print('Tailscale recovery could not read the bounded current peer status.', file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, subprocess.SubprocessError):
         return 1

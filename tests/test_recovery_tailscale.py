@@ -602,6 +602,78 @@ class TailnetAdmissionTests(TestCase):
                             tailscale._authorize_connection(connection, daemon, cfg, origin)
                     self.assertEqual(connection.recv(len(message)), message)
 
+    def test_native_omitted_authorization_needs_the_exact_live_administrator_and_same_daemon(self):
+        approved = approved_peer()
+        node, user = approved['Node'], approved['UserProfile']
+        node.pop('MachineAuthorized')
+        node['Addresses'].append('fd7a:115c:a1e0::23/128')
+        key = node['Key']
+        matching_peer = {'PublicKey': key, 'ID': node['StableID'], 'UserID': user['ID'], 'DNSName': node['Name'],
+                         'TailscaleIPs': ['100.64.1.23', 'fd7a:115c:a1e0::23'],
+                         'InNetworkMap': True, 'Online': True, 'InMagicSock': True, 'InEngine': False}
+        current = {**status(), 'Peer': {key: matching_peer}, 'User': {str(user['ID']): user}}
+        identity = (1, 12, 100)
+        another_daemon = (1, 12, 101)
+        observation = identity, ADDRESSES, NODE_KEY
+        daemon = object()
+        origin = urlsplit(f'https://{HOST}:{PORT}')
+        with listener() as relay, socket.create_connection(relay.getsockname(), timeout=2) as sender:
+            cfg = gated_configuration(relay.getsockname()[1])
+            connection, peer = relay.accept()
+            with FixtureListener(fileno=connection.detach()) as connection:
+                message = b'first TLS bytes remain unread'
+                sender.sendall(message)
+
+                def authorize(whois, snapshot, *, owner=identity, responder=identity, native=True,
+                              permitted=False, read_snapshot=True, kernel_check=None):
+                    with (mock.patch.object(tailscale, '_observe_node', return_value=observation),
+                          mock.patch.object(tailscale, '_require_daemon_socket', side_effect=kernel_check) as kernel,
+                          mock.patch.object(tailscale, '_local', side_effect=[(whois, owner), (snapshot, responder)]) as api):
+                        if permitted:
+                            tailscale._authorize_connection(connection, daemon, cfg, origin, native_secondary=native)
+                            expected_checks = 2 if read_snapshot else 1
+                            self.assertEqual(kernel.call_args_list, [mock.call(identity[2], peer, relay.getsockname())]
+                                             * expected_checks)
+                        else:
+                            with self.assertRaises(ValueError):
+                                tailscale._authorize_connection(connection, daemon, cfg, origin, native_secondary=native)
+                        calls = [mock.call(daemon, f'whois?proto=tcp&addr=127.0.0.1%3A{peer[1]}')]
+                        if read_snapshot:
+                            calls.append(mock.call(daemon, 'status?peers=true'))
+                        self.assertEqual(api.call_args_list, calls)
+
+                authorize(approved, current, permitted=True)
+                authorize(approved_peer(), current, native=False, permitted=True, read_snapshot=False)
+                authorize(approved, current, native=False, read_snapshot=False)
+                authorize(approved, current, owner=another_daemon, read_snapshot=False)
+                authorize(approved, current, responder=another_daemon)
+                authorize(approved, current, kernel_check=[None, ValueError('Native socket ownership ended')])
+                with (mock.patch.object(tailscale, '_observe_node', return_value=observation),
+                      mock.patch.object(tailscale, '_require_daemon_socket'),
+                      mock.patch.object(tailscale, '_local', side_effect=[(approved, identity),
+                          ValueError('A bounded LocalAPI read was refused')])):
+                    with self.assertRaises(tailscale.CurrentPeerStatusUnavailable):
+                        tailscale._authorize_connection(connection, daemon, cfg, origin, native_secondary=True)
+                for value in (False, None, 1):
+                    authorize({**approved, 'Node': {**node, 'MachineAuthorized': value}}, current, read_snapshot=False)
+                for change in ({'Peer': None}, {'Peer': {}}, {'User': {}},
+                               {'CurrentTailnet': {**current['CurrentTailnet'], 'Name': 'foreign.example'}},
+                               {'Self': {**current['Self'], 'Online': False}}):
+                    with self.subTest(snapshot=change):
+                        authorize(approved, {**current, **change})
+                for change in ({'Online': False}, {'InNetworkMap': False}, {'InMagicSock': False}, {'Expired': True},
+                               {'ID': 'nWrong'}, {'PublicKey': NODE_KEY}, {'TailscaleIPs': ['100.64.1.23']},
+                               {'UserID': 502}, {'DNSName': HOST + '.'}, {'Tags': ['tag:denied']},
+                               {'ShareeNode': True}, {'UnsignedPeerAPIOnly': True}, {'AltSharerUserID': 900}):
+                    with self.subTest(peer=change):
+                        authorize(approved, {**current, 'Peer': {key: {**matching_peer, **change}}})
+                authorize(approved, {**current, 'User': {str(user['ID']): {**user, 'LoginName': DENIED}}})
+                for change in ({'Expired': True}, {'Tags': ['tag:denied']}, {'UnsignedPeerAPIOnly': True},
+                               {'Sharer': 900}, {'Name': 'peer.foreign.example.'}):
+                    with self.subTest(whois=change):
+                        authorize({**approved, 'Node': {**node, **change}}, current, read_snapshot=False)
+                self.assertEqual(connection.recv(len(message)), message)
+
     def test_kernel_table_needs_one_established_root_outbound_tuple(self):
         source = '127.0.0.1', 40000
         target = '127.0.0.1', 9444

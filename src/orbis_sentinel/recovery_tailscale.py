@@ -55,6 +55,10 @@ RELAY_LIMIT = 1024 * 1024
 RELAY_SECONDS = 20
 
 
+class CurrentPeerStatusUnavailable(ValueError):
+    """The bounded current network map response could not be read."""
+
+
 def _refuse(message):
     raise ValueError(message) from None
 
@@ -414,12 +418,13 @@ def _check_dedicated_preferences(prefs):
         _refuse('The dedicated recovery daemon must not provide alternate routing or administration.')
 
 
-def _approved_peer(response, identities, self_key, hostname):
+def _approved_peer(response, identities, self_key, hostname, *, verify_current=None):
     node = _mapping(response.get('Node'))
     user = _mapping(response.get('UserProfile'))
     login, user_id = user.get('LoginName'), user.get('ID')
     node_key = node.get('Key')
     name = node.get('Name')
+    omitted_authorization = 'MachineAuthorized' not in node
     _, suffix = hostname.split('.', 1)
     if (not _matches(LOGIN, login) or not _user_id(user_id) or identities.get(login) != user_id
             or not _user_id(node.get('User')) or node['User'] != user_id
@@ -427,13 +432,39 @@ def _approved_peer(response, identities, self_key, hostname):
             or not _matches(NODE_ID, node.get('StableID'))
             or type(name) is not str or not name.endswith('.' + suffix + '.')
             or node.get('Tags') not in (None, []) or node.get('Sharer', 0) != 0
-            or node.get('Expired', False) is not False or node.get('MachineAuthorized') is not True
+            or node.get('Expired', False) is not False
+            or (verify_current is None if omitted_authorization else node['MachineAuthorized'] is not True)
             or node.get('UnsignedPeerAPIOnly', False) is not False):
         _refuse('The current Tailscale peer is outside the recovery admission.')
+    addresses = set()
     for address in _strings(node.get('Addresses')):
         network = ip_network(address, strict=True)
         if network.num_addresses != 1 or not any(network.network_address in tailnet for tailnet in TCP_NETS):
             _refuse('Tailscale did not supply an authenticated private peer address.')
+        addresses.add(network.network_address)
+    if omitted_authorization:
+        if (len(addresses) != len(node['Addresses']) or len(addresses) > 2
+                or len({address.version for address in addresses}) != len(addresses)
+                or any(address.version == 6 and address.scope_id is not None for address in addresses)):
+            _refuse('Tailscale supplied ambiguous private peer addresses.')
+        verify_current(node, user, addresses)
+
+
+def _require_current_peer(status, node, user, addresses):
+    key, identity = node['Key'], user['ID']
+    peer = _mapping(_mapping(status.get('Peer')).get(key))
+    login = _mapping(_mapping(status.get('User')).get(str(identity)))
+    values = _strings(peer.get('TailscaleIPs'))
+    current = {ip_address(address) for address in values}
+    if (peer.get('InNetworkMap') is not True or peer.get('Online') is not True
+            or peer.get('InMagicSock') is not True or peer.get('Expired', False) is not False
+            or peer.get('ID') != node['StableID'] or peer.get('PublicKey') != key or peer.get('DNSName') != node['Name']
+            or not _user_id(peer.get('UserID')) or peer['UserID'] != identity
+            or not _user_id(login.get('ID')) or login['ID'] != identity or login.get('LoginName') != user['LoginName']
+            or peer.get('Tags') not in (None, []) or peer.get('ShareeNode', False) is not False
+            or peer.get('AltSharerUserID', 0) != 0 or peer.get('UnsignedPeerAPIOnly', False) is not False
+            or len(current) != len(values) or current != addresses):
+        _refuse('The Tailscale peer is outside the current approved network map.')
 
 
 def _selected_origin(edge, config):
@@ -506,7 +537,7 @@ def _require_daemon_socket(pid, source, destination):
         _refuse('The accepted relay connection is not owned by the recovery daemon.')
 
 
-def _authorize_connection(connection, daemon, config, origin):
+def _authorize_connection(connection, daemon, config, origin, *, native_secondary=False):
     peer_tuple = _relay_tuple(connection, config['relayPort'])
     # Raw Serve registers the native tuple before forwarding any client bytes.
     connection.settimeout(3)
@@ -518,7 +549,21 @@ def _authorize_connection(connection, daemon, config, origin):
     whois, serving_daemon = _local(daemon, endpoint)
     if serving_daemon != observed[0]:
         _refuse('The Tailscale daemon changed during peer admission.')
-    _approved_peer(whois, config['administratorIds'], observed[2], origin.hostname)
+
+    def verify_current(node, user, addresses):
+        # Some provider netmaps omit the legacy MachineAuthorized boolean.
+        # An actual vendor-owned TCP flow must still match a current active peer.
+        try:
+            status, status_daemon = _local(daemon, 'status?peers=true')
+        except (OSError, ValueError, HTTPException):
+            raise CurrentPeerStatusUnavailable from None
+        if status_daemon != observed[0] or _node_details(status, config, origin.hostname) != observed[1:]:
+            _refuse('The Tailscale daemon changed during peer admission.')
+        _require_current_peer(status, node, user, addresses)
+        _require_daemon_socket(status_daemon[2], peer_tuple, connection.getsockname())
+
+    _approved_peer(whois, config['administratorIds'], observed[2], origin.hostname,
+                   verify_current=verify_current if native_secondary and config['schema'] == GATED_SCHEMA else None)
     if _relay_tuple(connection, config['relayPort']) != peer_tuple:
         _refuse('The recovery relay peer changed during admission.')
 

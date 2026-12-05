@@ -278,6 +278,7 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
                                 verify_package=lambda: None, inspect_primary=lambda: self.current)
                 self.assertEqual(admit(), 9443)
                 self.assertEqual(native_authority.call_args.args[2]['administratorIds'], {'admin@example.com': 335})
+                self.assertEqual(native_authority.call_args.kwargs, {'native_secondary': True})
                 native_authority.side_effect = ValueError('Ordinary member refused by native peer verification')
                 with self.assertRaises(ValueError):
                     admit()
