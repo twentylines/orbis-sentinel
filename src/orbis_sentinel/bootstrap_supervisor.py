@@ -751,7 +751,10 @@ class PublishedBootstrapSupervisor:
 
 
 def _read_saved_key():
-    with open('/dev/tty', 'r+', encoding='utf-8') as terminal, warnings.catch_warnings():
+    # getpass opens its own input descriptor. A buffered read/write stream
+    # requires seeking, which a terminal does not support.
+    descriptor = os.open('/dev/tty', os.O_WRONLY | os.O_NOCTTY)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as terminal, warnings.catch_warnings():
         if not terminal.isatty():
             fail()
         warnings.simplefilter('error', getpass.GetPassWarning)

@@ -1251,6 +1251,47 @@ class BootstrapDispatcherTests(unittest.TestCase):
                 self.assertNotIn('private-input-fixture', stderr.getvalue())
             self.assertEqual(dispatch.call_count, 1)
 
+    def test_hidden_tty_on_a_nonseekable_terminal(self):
+        import pty
+        import select
+        import subprocess
+        import termios
+
+        command = '''import fcntl, sys, termios
+from orbis_sentinel.bootstrap_supervisor import _read_saved_key
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+sys.exit(0 if _read_saved_key() == 'orbis-recovery-' + 'A' * 43 else 1)
+'''
+        key = b'orbis-recovery-' + b'A' * 43
+        prompt = b'Enter the recovery key from your saved copy: '
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen([sys.executable, '-B', '-c', command], stdin=slave, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True) as child:
+                try:
+                    received = bytearray()
+                    deadline = time.monotonic() + 10
+                    while prompt not in received:
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0, 'The hidden key prompt did not appear')
+                        self.assertIsNone(child.poll(), 'The reader stopped before displaying the key prompt')
+                        if select.select([master], [], [], min(remaining, 0.2))[0]:
+                            received.extend(os.read(master, 512))
+                            self.assertLess(len(received), 4096)
+                    self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
+                    self.assertEqual(os.write(master, key + b'\n'), len(key) + 1)
+                    self.assertEqual(child.wait(timeout=5), 0)
+                    while select.select([master], [], [], 0)[0]:
+                        received.extend(os.read(master, 512))
+                    self.assertNotIn(key, received)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=5)
+        finally:
+            os.close(slave)
+            os.close(master)
+
     def test_hidden_tty_refuses_fallback_before_key_entry(self):
         import getpass
         import warnings
@@ -1258,11 +1299,13 @@ class BootstrapDispatcherTests(unittest.TestCase):
         handle = mock.MagicMock()
         handle.__enter__.return_value = handle
         handle.isatty.return_value = True
-        with (mock.patch('builtins.open', return_value=handle) as opened,
+        with (mock.patch.object(os, 'open', return_value=37) as opened,
+              mock.patch.object(os, 'fdopen', return_value=handle) as stream,
               mock.patch.object(getpass, 'getpass', side_effect=lambda *_args, **_kwargs: warnings.warn(
                   'fixture fallback', getpass.GetPassWarning)), self.assertRaises(getpass.GetPassWarning)):
             _read_saved_key()
-        opened.assert_called_once_with('/dev/tty', 'r+', encoding='utf-8')
+        opened.assert_called_once_with('/dev/tty', os.O_WRONLY | os.O_NOCTTY)
+        stream.assert_called_once_with(37, 'w', encoding='utf-8')
 
 
 if __name__ == '__main__': unittest.main()
