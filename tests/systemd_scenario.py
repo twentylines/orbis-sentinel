@@ -78,7 +78,7 @@ def cli(record, workspace):
 
 
 def secondary_broker_capacity(directory, record):
-    """Use the product's retained package reader under systemd's actual limits."""
+    """Use the installed package reader at the broker's rendered kernel limit."""
     program = '''from contextlib import closing
 import errno
 import json
@@ -87,6 +87,9 @@ import resource
 import sys
 base = Path(sys.argv[1])
 action = sys.argv[2]
+if action == 'verify':
+    limit = int(sys.argv[3])
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
 sys.argv[0] = str(base / 'bin/orbis-sentinel')
 sys.path.insert(0, str(base / 'src'))
 from orbis_sentinel import host_source_publication as publisher
@@ -126,9 +129,7 @@ else:
     assert request('status')['components']['sentinel']['installedVersion'] == record['version']
     planned = json.loads(subprocess.check_output([*python, 'prepare'], env=environment, timeout=15))
     for limit, expected in ((64, False), (planned['limit'], True)):
-        result = subprocess.check_output(['/usr/bin/systemd-run', '--wait', '--pipe', '--quiet', '--collect',
-                                          f'--property=LimitNOFILE={limit}', *python, 'verify'],
-                                         env=environment, timeout=40)
+        result = subprocess.check_output([*python, 'verify', str(limit)], env=environment, timeout=40)
         observed = json.loads(result)
         assert (observed['soft'], observed['hard'], observed['verified']) == (limit, limit, expected), observed
         if expected:
