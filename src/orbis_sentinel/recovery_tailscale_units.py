@@ -2,7 +2,7 @@
 
 import re
 
-from .bootstrap_source import fail
+from .bootstrap_source import HOST_STATE, fail, hash_value
 
 
 SCHEMA = 'orbis.sentinel-recovery-tailscale-units.v1'
@@ -21,6 +21,8 @@ BOOT_STAGE = 'boot'
 NAMES = (SOCKET, SERVICE)
 RELAY_FD_NAME = 'recovery-tailscale-connection'
 INPUTS = '/etc/orbis-sentinel/recovery-tailscale'
+SECONDARY_HOST_SCOPE = '# Secondary recovery binds its reviewed host installation here.\n'
+INACCESSIBLE = 'InaccessiblePaths=-/run/docker.sock -/run/orbis -/var/lib/orbis\n'
 LAUNCHER = re.compile(r'/opt/orbis-sentinel/releases/[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?/bin/orbis-sentinel\Z')
 KEY = re.compile(r'[A-Za-z][A-Za-z0-9]*\Z')
 SOCKET_PROFILE = {
@@ -91,6 +93,28 @@ def _strict_profile(body):
             fail()
         sections[current][key] = value
     return document, sections
+
+
+def secondary_host_scope_required(templates):
+    marker = SECONDARY_HOST_SCOPE.encode('ascii')
+    counts = tuple(templates.get(name, b'').count(marker) for name in (SERVICE, BOOT))
+    if counts not in ((0, 0), (1, 1)):
+        fail()
+    return counts[0] == 1
+
+
+def scoped_secondary_service(document, installation_scope):
+    if SECONDARY_HOST_SCOPE not in document and installation_scope is None:
+        # Retained packages must continue to reproduce their installed bytes.
+        return document
+    marker = INACCESSIBLE + SECONDARY_HOST_SCOPE
+    if not hash_value(installation_scope) or document.count(marker) != 1:
+        fail()
+    namespace = HOST_STATE / 'installations' / installation_scope
+    return document.replace(marker,
+                            'InaccessiblePaths=-/run/docker.sock -/run/orbis\n'
+                            'TemporaryFileSystem=/var/lib/orbis:ro\n'
+                            f'BindReadOnlyPaths={namespace}:{namespace}:norbind\n')
 
 
 def plan(templates, launcher, port, *, boot=False):

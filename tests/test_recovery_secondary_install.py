@@ -48,6 +48,7 @@ class SecondaryInstallTests(unittest.TestCase):
         launch = {'packageSha256': 'a' * 64, 'publicGeneration': 'b' * 64, 'backendGeneration': 'c' * 64,
                   'publicStageSha256': '3' * 64}
         self.primary = dict.fromkeys(subject.retained.LocalRecoveryPredecessor.__dataclass_fields__, '1' * 64)
+        self.host_scope = '2' * 64
         self.origin = public['origin']
         review = {'tailscaleProfile': public, 'tailscaleBinding': {'relayPort': 19443},
                   'localPredecessor': self.primary}
@@ -81,8 +82,45 @@ class SecondaryInstallTests(unittest.TestCase):
         self.running.add(unit)
         self.consequences.append(unit)
 
-    def install(self):
-        return subject.install_secondary_native(self.package, lambda: None, system=self.native)
+    def install(self, *, resume=False):
+        return subject.install_secondary_native(self.package, lambda: None, system=self.native, resume=resume,
+                                                host_scope=self.host_scope)
+
+    def register_boot(self):
+        subject._register_secondary_boot(self.package, lambda: None, self.native, host_scope=self.host_scope)
+
+    def test_only_bound_primary_namespace_is_available_to_new_relay_and_boot(self):
+        plan = self.install()
+        try:
+            older = {**self.package, 'relayTemplates': {name: template.replace(
+                relay_units.SECONDARY_HOST_SCOPE.encode('ascii'), b'')
+                for name, template in self.package['relayTemplates'].items()}}
+        except AttributeError:
+            self.fail('new scoped mount template support is missing')
+        scope = relay_units.HOST_STATE / 'installations' / self.host_scope
+        relay_body = plan['files'][str(self.system_units / relay.SERVICE)]['body']
+        selected = {'launchSha256': 'e' * 64}
+        boot_body, boot_record = subject._boot_plan(self.package, selected, host_scope=self.host_scope)
+        for body in (relay_body, boot_body.decode('ascii')):
+            profile = relay_units._strict_profile(body.encode('ascii'))[1]['Service']
+            self.assertEqual(profile['InaccessiblePaths'], '-/run/docker.sock -/run/orbis')
+            self.assertEqual(profile['TemporaryFileSystem'], '/var/lib/orbis:ro')
+            self.assertEqual(profile['BindReadOnlyPaths'], f'{scope}:{scope}:norbind')
+        self.assertNotEqual(subject._boot_plan(self.package, selected, host_scope='3' * 64)[1], boot_record)
+        legacy, _ = subject._boot_plan(older, selected)
+        self.assertNotIn(b'BindReadOnlyPaths', legacy)
+        self.assertIn(relay_units.INACCESSIBLE.encode('ascii'), legacy)
+        review = {'localPredecessor': self.primary}
+        local_owner = subject.retained.LocalRecoveryPredecessor(**self.primary)
+        authority = Mock(return_value=(local_owner, self.host_scope))
+        self.assertIsNone(startup.reviewed_host_scope(older, review, authority))
+        authority.assert_not_called()
+        self.assertEqual(startup.reviewed_host_scope(self.package, review, authority), self.host_scope)
+        for observation in ((local_owner, '../scope'), (None, self.host_scope)):
+            with self.assertRaises(ValueError):
+                startup.reviewed_host_scope(self.package, review, lambda: observation)
+        with self.assertRaises(ValueError):
+            relay.unit_plan(self.package, 19443)
 
     def test_existing_foreign_files_are_preserved_before_group_or_service_changes(self):
         foreign = self.system_units / broker.SOCKET
@@ -109,7 +147,7 @@ class SecondaryInstallTests(unittest.TestCase):
         self.native.state.reset_mock()
         self.native.start.reset_mock()
         with patch.object(subject, 'broker_group_id', return_value=937):
-            subject.install_secondary_native(self.package, lambda: None, system=self.native, resume=True)
+            self.install(resume=True)
         self.assertEqual([entry.args[0] for entry in self.native.state.call_args_list], list(self.local_starts))
         self.assertEqual([entry.args[0] for entry in self.native.start.call_args_list], list(self.local_starts))
 
@@ -126,7 +164,7 @@ class SecondaryInstallTests(unittest.TestCase):
 
     def test_boot_cannot_install_missing_files_or_repair_modified_service(self):
         with self.assertRaises((OSError, ValueError)):
-            subject.install_secondary_native(self.package, lambda: None, system=self.native, resume=True)
+            self.install(resume=True)
         self.native.start.assert_not_called()
         self.install()
         known = self.system_units / broker.SOCKET
@@ -134,7 +172,7 @@ class SecondaryInstallTests(unittest.TestCase):
         self.native.start.reset_mock()
         self.native.ensure_group.reset_mock()
         with patch.object(subject, 'broker_group_id', return_value=937), self.assertRaises(ValueError):
-            subject.install_secondary_native(self.package, lambda: None, system=self.native, resume=True)
+            self.install(resume=True)
         self.native.start.assert_not_called()
         self.native.ensure_group.assert_not_called()
         self.assertEqual(known.read_bytes(), b'changed service')
@@ -147,7 +185,7 @@ class SecondaryInstallTests(unittest.TestCase):
         link = folder / subject.BOOT
         link.symlink_to('../foreign.service')
         with patch.object(subject.retained, '_command') as command, self.assertRaises(ValueError):
-            subject._register_secondary_boot(self.package, lambda: None, self.native)
+            self.register_boot()
         command.assert_not_called()
         self.assertEqual(os.readlink(link), '../foreign.service')
         self.assertFalse(unit.exists())
@@ -158,9 +196,9 @@ class SecondaryInstallTests(unittest.TestCase):
             link.symlink_to('../' + subject.BOOT)
 
         with patch.object(subject.retained, '_command', side_effect=enable) as command:
-            subject._register_secondary_boot(self.package, lambda: None, self.native)
+            self.register_boot()
             first = unit.stat().st_ino
-            subject._register_secondary_boot(self.package, lambda: None, self.native)
+            self.register_boot()
         command.assert_called_once()
         self.assertEqual(unit.stat().st_ino, first)
         self.assertIn(subject.BOOT_COMMAND, unit.read_text())
@@ -172,7 +210,7 @@ class SecondaryInstallTests(unittest.TestCase):
         folder.mkdir()
         with patch.object(subject.retained, '_command',
                 side_effect=lambda *_: (folder / subject.BOOT).symlink_to('../' + subject.BOOT)):
-            subject._register_secondary_boot(self.package, lambda: None, self.native)
+            self.register_boot()
         retained_launcher = Path(self.package['launcher'])
         self.assertIn(f'{retained_launcher} {subject.BOOT_COMMAND}', (self.system_units / subject.BOOT).read_text())
         retained = retained_launcher.parent.parent
@@ -196,7 +234,9 @@ class SecondaryInstallTests(unittest.TestCase):
             publisher._running_from(retained)
             return {'installation': binding}
 
-        local = SimpleNamespace(_package=package, inspect_local_startup_owner=Mock())
+        owner = subject.retained.LocalRecoveryPredecessor(**self.primary)
+        local = SimpleNamespace(_package=package, inspect_local_startup_owner=Mock(),
+                                inspect_local_startup_scope=Mock(return_value=(owner, self.host_scope)))
         boot = {'MainPID': str(os.getpid()), 'ActiveState': 'activating'}
         with (patch.object(publisher, 'sys', boot_process),
               patch.object(publisher, '__file__', str(retained / 'src/orbis_sentinel/host_source_publication.py')),
@@ -217,6 +257,7 @@ class SecondaryInstallTests(unittest.TestCase):
             start.assert_called_once()
             self.assertIs(start.call_args.args[0], self.package)
             self.assertTrue(start.call_args.kwargs['resume'])
+            self.assertEqual(start.call_args.kwargs['host_scope'], self.host_scope)
             producer.assert_not_called()
             self.assertEqual(subject.run_secondary_install(), 1)
             producer.assert_called_once()
@@ -253,13 +294,15 @@ class SecondaryInstallTests(unittest.TestCase):
               patch.object(subject, '_signed_out_secondary', side_effect=ValueError),
               patch.object(subject.time, 'monotonic', side_effect=[0, 9])):
             with self.assertRaises(ValueError):
-                subject.enable_secondary_native(self.package, lambda: None, lambda: None, system=self.native)
+                subject.enable_secondary_native(self.package, lambda: None, lambda: None, system=self.native,
+                                                host_scope=self.host_scope)
         self.assertNotIn(relay.SOCKET, self.running)
         self.consequences.clear()
         with (patch.object(subject, 'publish_secondary_startup', side_effect=publish),
               patch.object(subject, 'hold_staged_secondary_https', stage),
               patch.object(subject, '_signed_out_secondary', side_effect=observed)):
-            result = subject.enable_secondary_native(self.package, lambda: None, lambda: None, system=self.native)
+            result = subject.enable_secondary_native(self.package, lambda: None, lambda: None, system=self.native,
+                                                     host_scope=self.host_scope)
         self.assertEqual(result['phase'], 'tailscale-recovery-listening')
         self.assertEqual(self.consequences, [*self.local_starts, 'published local approval',
                                             'verified signed-out session', relay.SOCKET])
@@ -294,6 +337,8 @@ class SecondaryInstallTests(unittest.TestCase):
 
     def test_current_collector_activates_a_review_that_already_selected_the_older_package(self):
         retained = {**self.package, 'launcher': '/opt/orbis-sentinel/releases/0.1.0-dev.43/bin/orbis-sentinel'}
+        retained['relayTemplates'] = {name: template.replace(relay_units.SECONDARY_HOST_SCOPE.encode('ascii'), b'')
+                                      for name, template in self.package['relayTemplates'].items()}
         binding = {**retained['binding'], 'version': '0.1.0-dev.43'}
         retained['binding'] = binding
         current = Path('/opt/orbis-sentinel/releases/0.1.0-dev.44')

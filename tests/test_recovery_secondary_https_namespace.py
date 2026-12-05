@@ -266,7 +266,7 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
                 installed = publish()
                 self.assertTrue((store / 'active').is_symlink())
                 self.assertEqual(installed.origin, self.public['origin'])
-            relay_plan = secondary_relay.unit_plan(package, 19443)
+            relay_plan = secondary_relay.unit_plan(package, 19443, host_scope='b' * 64)
             self.assertEqual(relay_plan['listen'], '127.0.0.1:19443')
             self.assertEqual({Path(name).name for name in relay_plan['files']},
                              {secondary_relay.SOCKET, secondary_relay.SERVICE})

@@ -24,7 +24,7 @@ from .recovery_secondary_https_namespace import NAME, hold_staged_secondary_http
 from .recovery_secondary_proof import BROKER_GROUP, broker_group_id
 from .recovery_secondary_startup import (
     _held_startup_selection, _package_identity, _plan, _require_local_owner, hold_configured_secondary_package,
-    publish_secondary_startup,
+    publish_secondary_startup, reviewed_host_scope,
 )
 from .recovery_worker_provision import _subdirectory
 
@@ -37,12 +37,12 @@ BOOT_COMMAND = '--resume-secondary-tailscale-recovery'
 UNIT_SEARCH_PATH = re.compile(r'/[A-Za-z0-9_./-]+')
 
 
-def _native_plan(package, selected, launch, review):
+def _native_plan(package, selected, launch, review, *, host_scope=None):
     edge = _plan(package, launch, selected, review['tailscaleProfile'])
     if digest(encoded(edge)) != selected['unitPlanSha256']:
         fail()
     proof = broker.plan(package['launcher'], _package_identity(package))
-    guard = relay.unit_plan(package, review['tailscaleBinding']['relayPort'])
+    guard = relay.unit_plan(package, review['tailscaleBinding']['relayPort'], host_scope=host_scope)
     files = {**proof['files'], **edge['files'], **guard['files']}
     if len(files) != 7:
         fail()
@@ -105,12 +105,12 @@ class SecondaryNativeSystem:
         retained._command(retained.SYSTEMCTL, 'start', unit)
 
 
-def install_secondary_native(package, verify_package, *, system=None, resume=False):
+def install_secondary_native(package, verify_package, *, system=None, resume=False, host_scope=None):
     """Place exact native files and start the local broker and HTTPS listener."""
     publisher._root()
     system = SecondaryNativeSystem() if system is None else system
     with _held_startup_selection() as (selected, launch, review, _, verify_launch):
-        plan = _native_plan(package, selected, launch, review)
+        plan = _native_plan(package, selected, launch, review, host_scope=host_scope)
         state_path = namespace(NAME).state
         record = encoded({'schema': SCHEMA, 'operationId': selected['operationId'],
                           'planSha256': digest(encoded(plan))})
@@ -193,16 +193,18 @@ def _signed_out_secondary(staged, config):
         fail()
 
 
-def enable_secondary_native(package, verify_package, inspect_primary, *, system=None, observation_system=None, resume=False):
+def enable_secondary_native(package, verify_package, inspect_primary, *, system=None, observation_system=None,
+                            resume=False, host_scope=None):
     """Start the private provider relay only after the signed-out gateway responds."""
     publisher._root()
     system = SecondaryNativeSystem() if system is None else system
-    plan = install_secondary_native(package, verify_package, system=system, resume=resume)
+    plan = install_secondary_native(package, verify_package, system=system, resume=resume, host_scope=host_scope)
     admission = publish_secondary_startup(package=package, verify_package=verify_package,
                                           inspect_primary=inspect_primary, policy_inputs=relay.INPUTS,
                                           system=observation_system)
     with _held_startup_selection() as (selected, launch, review, _, verify_launch):
-        if _native_plan(package, selected, launch, review) != plan or admission.origin != review['tailscaleProfile']['origin']:
+        if (_native_plan(package, selected, launch, review, host_scope=host_scope) != plan
+                or admission.origin != review['tailscaleProfile']['origin']):
             fail()
         primary = retained.LocalRecoveryPredecessor(**review['localPredecessor'])
         with hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'],
@@ -241,7 +243,7 @@ def enable_secondary_native(package, verify_package, inspect_primary, *, system=
                     'nativeRelayActive': True, 'operationId': selected['operationId']}
 
 
-def _boot_plan(package, selected):
+def _boot_plan(package, selected, *, host_scope=None):
     template = package['relayTemplates'][relay_units.BOOT]
     document, profile = relay_units._strict_profile(template)
     launcher = package['launcher']
@@ -251,6 +253,7 @@ def _boot_plan(package, selected):
     body = document.replace('ExecStart=/usr/bin/false', 'ExecStart=' + command).replace(
         'After=network-online.target ', 'After=network-online.target orbis-sentinel-recovery.service ').replace(
         'CapabilityBoundingSet=CAP_SYS_PTRACE', 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE')
+    body = relay_units.scoped_secondary_service(body, host_scope)
     body = (body + '\n[Install]\nWantedBy=multi-user.target\n').encode('ascii')
     relay_units._strict_profile(body)
     record = encoded({'schema': 'orbis.sentinel-recovery-secondary-boot.v1',
@@ -284,14 +287,14 @@ def _check_boot_service(system, unit):
         fail()
 
 
-def _register_secondary_boot(package, verify_package, system):
+def _register_secondary_boot(package, verify_package, system, *, host_scope=None):
     """Enable just the fixed service after the first real private admission."""
     unit = retained.UNIT_ROOT / BOOT
     with (_held_startup_selection() as (selected, _, _, _, verify_launch),
           PrivateDirectory(namespace(NAME).state) as root,
           _subdirectory(root, 'native-install') as directory, closing(publisher._Pins()) as pins):
         fcntl.flock(directory.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        body, record = _boot_plan(package, selected)
+        body, record = _boot_plan(package, selected, host_scope=host_scope)
         system.locate_units({'units': [BOOT], 'files': {str(unit): None}})
         linked = _check_boot_dependency(pins, unit, optional=True)
         if not publisher._exists(directory.fd, BOOT_INTENT):
@@ -326,7 +329,7 @@ def _register_secondary_boot(package, verify_package, system):
             intent.verify()
 
 
-def _resume_secondary_boot(local, package, verify_package, system):
+def _resume_secondary_boot(local, package, verify_package, system, *, host_scope=None):
     from .recovery_tailscale_companion_install import _require_daemon_context, resume_companion
 
     _require_daemon_context()
@@ -335,7 +338,7 @@ def _resume_secondary_boot(local, package, verify_package, system):
           PrivateDirectory(namespace(NAME).state) as root,
           _subdirectory(root, 'native-install') as directory, closing(publisher._Pins()) as pins):
         fcntl.flock(directory.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        body, expected = _boot_plan(package, selected)
+        body, expected = _boot_plan(package, selected, host_scope=host_scope)
         with PrivateFile(directory, BOOT_INTENT, 4096) as intent:
             if intent.body != expected or retained._read_fixed(pins, unit, 0o644) != body:
                 fail()
@@ -348,7 +351,7 @@ def _resume_secondary_boot(local, package, verify_package, system):
             verify_launch()
             resume_companion(local, review['localPredecessor']['installation_id'])
             result = enable_secondary_native(package, verify_package, local.inspect_local_startup_owner,
-                                             system=system, resume=True)
+                                             system=system, resume=True, host_scope=host_scope)
             intent.verify()
             pins.verify()
             verify_launch()
@@ -364,11 +367,16 @@ def run_secondary_install(*, resume=False):
                 publisher._producer(sources)
             with hold_configured_secondary_package(require_launcher=resume) as (local, package, verify):
                 system = SecondaryNativeSystem()
+                with _held_startup_selection() as (_, _, review, _, verify_launch):
+                    host_scope = reviewed_host_scope(package, review, lambda: local.inspect_local_startup_scope())
+                    verify_launch()
+                    verify()
                 if resume:
-                    result = _resume_secondary_boot(local, package, verify, system)
+                    result = _resume_secondary_boot(local, package, verify, system, host_scope=host_scope)
                 else:
-                    result = enable_secondary_native(package, verify, local.inspect_local_startup_owner, system=system)
-                    _register_secondary_boot(package, verify, system)
+                    result = enable_secondary_native(package, verify, local.inspect_local_startup_owner, system=system,
+                                                     host_scope=host_scope)
+                    _register_secondary_boot(package, verify, system, host_scope=host_scope)
                 result = {**result, 'bootRecoveryEnabled': True}
         print(json.dumps(result))
         return 0

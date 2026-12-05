@@ -201,6 +201,20 @@ def _require_local_owner(historical, inspect_primary):
     return historical
 
 
+def reviewed_host_scope(package, review, inspect_scope):
+    from .recovery_tailscale_units import secondary_host_scope_required
+
+    if not secondary_host_scope_required(package['relayTemplates']):
+        return None
+    if not callable(inspect_scope):
+        fail()
+    owner, scope = inspect_scope()
+    _require_local_owner(retained.LocalRecoveryPredecessor(**review['localPredecessor']), lambda: owner)
+    if not hash_value(scope):
+        fail()
+    return scope
+
+
 def publish_secondary_startup(*, package, verify_package, inspect_primary, policy_inputs, system=None):
     """Publish independent browser admission after matching the live service and tailnet policy."""
     with _held_launch_files() as (selected, record, verify_files):

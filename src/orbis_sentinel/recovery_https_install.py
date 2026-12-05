@@ -2286,6 +2286,11 @@ class EdgeInstall:
         """Read the original recovery owner from files, services and procfs."""
         return self._inspect_local_predecessor(probe=False)
 
+    def inspect_local_startup_scope(self):
+        """Return the verified owner and its exact host installation directory key."""
+        with self._held_local_predecessor(probe=False) as (predecessor, plan, _):
+            return predecessor, digest(os.fsencode(plan['scope']['root']))
+
     def _inspect_local_predecessor(self, *, probe):
         with self._held_local_predecessor(probe=probe) as (predecessor, _, _):
             return predecessor

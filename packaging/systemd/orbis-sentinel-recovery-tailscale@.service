@@ -29,6 +29,7 @@ ProtectClock=yes
 ProtectProc=default
 ProcSubset=all
 InaccessiblePaths=-/run/docker.sock -/run/orbis -/var/lib/orbis
+# Secondary recovery binds its reviewed host installation here.
 RestrictAddressFamilies=AF_INET AF_UNIX
 SocketBindDeny=any
 IPAddressDeny=any

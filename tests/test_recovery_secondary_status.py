@@ -86,7 +86,8 @@ class SecondaryStatusTests(unittest.TestCase):
         self.addCleanup(change.stop)
 
     def read(self):
-        return status.read_secondary_status({}, lambda: None, lambda: self.local, system=self.system)
+        return status.read_secondary_status({'relayTemplates': {}}, lambda: None, lambda: self.local,
+                                           system=self.system)
 
     def test_local_mode_reports_without_querying_the_companion(self):
         self.pointer.unlink()

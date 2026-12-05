@@ -22,7 +22,7 @@ SOCKET = 'orbis-sentinel-recovery-secondary-tailscale.socket'
 SERVICE = 'orbis-sentinel-recovery-secondary-tailscale@.service'
 
 
-def unit_plan(package, port):
+def unit_plan(package, port, *, host_scope=None):
     """Render the secondary relay without changing the existing relay template or unit."""
     templates = {name: package['relayTemplates'][name] for name in relay_units.NAMES}
     base = relay_units.plan(templates, package['launcher'], port)
@@ -30,6 +30,7 @@ def unit_plan(package, port):
         f'--relay-recovery-tailscale {relay_units.INPUTS}', DISPATCH).replace(
         ' -I ', ' -I -B ', 1).replace('CapabilityBoundingSet=CAP_SYS_PTRACE',
                                     'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE')
+    service = relay_units.scoped_secondary_service(service, host_scope)
     listener = base['files'][relay_units.SOCKET]
     files = {str(retained.UNIT_ROOT / name): {'mode': 0o644, 'body': body, 'sha256': digest(body.encode('ascii'))}
              for name, body in ((SERVICE, service), (SOCKET, listener))}

@@ -18,6 +18,7 @@ from .recovery_secondary_https_namespace import NAME, hold_staged_secondary_http
 from .recovery_secondary_install import SecondaryNativeSystem
 from .recovery_secondary_startup import (
     SELECTION_FILE, _held_startup_selection, _require_local_owner, hold_configured_secondary_package,
+    reviewed_host_scope,
 )
 
 
@@ -38,7 +39,7 @@ def _companion_state(info, config):
     return 'connected'
 
 
-def read_secondary_status(package, verify_package, inspect_primary, *, system=None):
+def read_secondary_status(package, verify_package, inspect_primary, *, system=None, inspect_scope=None):
     """Only offer the approved HTTPS URL while the protected local route is usable."""
     publisher._root()
     pointer = namespace(NAME).state / 'launch-authorizations' / SELECTION_FILE
@@ -75,7 +76,8 @@ def read_secondary_status(package, verify_package, inspect_primary, *, system=No
 
                 yield observe
 
-            plan = relay.unit_plan(package, config['relayPort'])
+            scope = reviewed_host_scope(package, review, inspect_scope)
+            plan = relay.unit_plan(package, config['relayPort'], host_scope=scope)
             socket_file = retained.UNIT_ROOT / relay.SOCKET
             unit = system.state(relay.SOCKET)
             if (unit['LoadState'], unit['FragmentPath'], unit['DropInPaths'], unit['NeedDaemonReload']) != (
@@ -108,7 +110,8 @@ def run_secondary_status():
                 result = _status('local-only')
             else:
                 with hold_configured_secondary_package(require_launcher=False) as (local, package, verify):
-                    result = read_secondary_status(package, verify, local.inspect_local_startup_owner)
+                    result = read_secondary_status(package, verify, local.inspect_local_startup_owner,
+                                                   inspect_scope=local.inspect_local_startup_scope)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
         result = _status('check-recovery-setup')
     print(json.dumps(result))

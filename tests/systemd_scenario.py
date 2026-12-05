@@ -137,26 +137,70 @@ else:
 
 
 def secondary_accept_yes_socket(systemd, directory):
-    """Let the isolated manager supply a genuine accepted IPv4 socket to the adapter."""
+    """Exercise the rendered relay and boot mount profiles in the real isolated manager."""
+    sys.path.insert(0, str(directory / 'src'))
+    from orbis_sentinel import recovery_secondary_install as secondary_install
+    from orbis_sentinel import recovery_secondary_relay as secondary_relay
+    from orbis_sentinel import recovery_tailscale_units as relay_units
+
     with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as unused:
         unused.bind(('127.0.0.1',0))
         port = unused.getsockname()[1]
     service = 'orbis-qualification-secondary-accepted'
+    boot = 'orbis-qualification-secondary-boot.service'
     probe = BASE/'accepted-secondary-socket.py'
-    script = '''from pathlib import Path
+    scope, sibling = (hashlib.sha256(uuid.uuid4().bytes).hexdigest() for _ in range(2))
+    host = Path('/var/lib/orbis/state/installations')
+    host.mkdir(parents=True, exist_ok=True)
+    installation = host/scope
+    unrelated = host/sibling
+    installation.mkdir(mode=0o700)
+    unrelated.mkdir(mode=0o700)
+    record_dir = installation/'private-records'
+    record_dir.mkdir(mode=0o700)
+    proof = record_dir/'receipt'
+    proof.write_bytes(b'native-qualification\n')
+    proof.chmod(0o600)
+    inode = installation.stat().st_ino
+    script = r'''import os
+from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(sys.argv[1])/'src'))
+from orbis_sentinel.bootstrap_source import PrivateDirectory, PrivateFile
 from orbis_sentinel import recovery_tailscale as tailscale
-with tailscale.inherited_connection(native_accept=True) as connection:
-    tailscale._relay_tuple(connection,int(sys.argv[2]))
-    connection.sendall(b'accepted-native-connection')
+from orbis_sentinel.recovery_worker_provision import _subdirectory
+
+root = Path(sys.argv[3])
+assert os.statvfs(root).f_flag & os.ST_RDONLY and not os.access(root, os.W_OK)
+assert root.resolve(strict=True) == root and root.stat().st_ino == int(sys.argv[4])
+assert set(root.parent.iterdir()) == {root}
+assert set(root.parent.parent.iterdir()) == {root.parent}
+with PrivateDirectory(root) as scope, _subdirectory(scope, 'private-records') as records:
+    with PrivateFile(records, 'receipt', 64) as proof:
+        assert proof.body == b'native-qualification\n'
+        proof.verify()
+if sys.argv[2] != 'boot':
+    with tailscale.inherited_connection(native_accept=True) as connection:
+        tailscale._relay_tuple(connection,int(sys.argv[2]))
+        connection.sendall(b'accepted-native-connection')
 '''
+    templates = directory/'packaging/systemd'
+    installed = json.loads((activation.STATE/'installed.json').read_bytes())
+    launcher = str(directory/'bin/orbis-sentinel')
+    package = {'relayTemplates': {name: (templates/name).read_bytes() for name in (*relay_units.NAMES, relay_units.BOOT)},
+               'launcher': launcher, 'binding': {'packageSha256': installed['sha256']}}
+    plan = secondary_relay.unit_plan(package, port, host_scope=scope)
+    relay_body = plan['files'][str(activation.UNITS/secondary_relay.SERVICE)]['body']
+    boot_body, _ = secondary_install._boot_plan(package, {'launchSha256': 'a'*64}, host_scope=scope)
+    command = f'/usr/bin/python3 -I -B {probe} {directory}'
+    relay_command = f'/usr/bin/python3 -I -B {launcher} {secondary_relay.DISPATCH}'
+    boot_command = f'/usr/bin/python3 -I -B {launcher} {secondary_install.BOOT_COMMAND}'
+    assert relay_body.count(relay_command) == boot_body.count(boot_command.encode('ascii')) == 1
     paths = {
         probe: script,
-        activation.UNITS/(service+'.socket'):
-            f'[Socket]\nListenStream=127.0.0.1:{port}\nAccept=yes\nFileDescriptorName=recovery-tailscale-connection\n',
-        activation.UNITS/(service+'@.service'):
-            f'[Unit]\nCollectMode=inactive-or-failed\n[Service]\nExecStart=/usr/bin/python3 -I -B {probe} {directory} {port}\n',
+        activation.UNITS/(service+'.socket'): plan['files'][str(activation.UNITS/secondary_relay.SOCKET)]['body'],
+        activation.UNITS/(service+'@.service'): relay_body.replace(relay_command, f'{command} {port} {installation} {inode}'),
+        activation.UNITS/boot: boot_body.decode('ascii').replace(boot_command, f'{command} boot {installation} {inode}'),
     }
     started = False
     created = []
@@ -166,6 +210,7 @@ with tailscale.inherited_connection(native_accept=True) as connection:
                 output.write(body)
             created.append(path)
         systemd.run('daemon-reload')
+        systemd.run('start',boot)
         systemd.run('start',service+'.socket')
         started = True
         with socket.create_connection(('127.0.0.1',port),timeout=10) as connection:
@@ -175,12 +220,18 @@ with tailscale.inherited_connection(native_accept=True) as connection:
                 assert len(result) <= 64
             assert result == b'accepted-native-connection', 'systemd accepted socket was not delivered to the native adapter'
     finally:
+        if activation.UNITS/boot in created:
+            systemd.run('stop',boot)
         if started:
             systemd.run('stop',service+'.socket')
         for path in created:
             assert path.is_file() and path.read_text() == paths[path]
             path.unlink()
         systemd.run('daemon-reload')
+        proof.unlink()
+        record_dir.rmdir()
+        installation.rmdir()
+        unrelated.rmdir()
 
 
 def signed_lease_roundtrip(old, new):
@@ -724,6 +775,7 @@ def main():
                   'independent-progress-with-stalled-host', 'unreviewed-independent-profile-change-refused',
                   'independent-progress-clears-after-supervisor-stop',
                   'secondary-proof-broker-retained-descriptor-capacity', 'secondary-relay-native-accept-yes-socket',
+                  'secondary-relay-and-boot-canonical-read-only-host-scope',
                   'supervisor-stop'],
         'oldVersion': old['version'], 'newVersion': new['version'],
         'orbisAdapterSource': '9e8f9f5bce1a7e8a3a7ee1d0070dbcd20228684f',
