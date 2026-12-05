@@ -93,6 +93,37 @@ class SecondaryInstallTests(unittest.TestCase):
         self.native.ensure_group.assert_not_called()
         self.native.start.assert_not_called()
 
+    def test_stock_systemd_rejects_bare_template_and_boot_reopens_only_loaded_units(self):
+        probe = 'orbis-sentinel-recovery-secondary-tailscale@orbis-vacancy-probe.service'
+
+        def stock_manager(unit):
+            if unit == relay.SERVICE:
+                raise ValueError('systemd requires a template instance')
+            return self.state_of_unit(unit)
+
+        self.native.state.side_effect = stock_manager
+        self.install()
+        self.assertIn(probe, [entry.args[0] for entry in self.native.state.call_args_list])
+        self.assertTrue((self.system_units / relay.SERVICE).is_file())
+        self.assertFalse((self.system_units / probe).exists())
+        self.native.state.reset_mock()
+        self.native.start.reset_mock()
+        with patch.object(subject, 'broker_group_id', return_value=937):
+            subject.install_secondary_native(self.package, lambda: None, system=self.native, resume=True)
+        self.assertEqual([entry.args[0] for entry in self.native.state.call_args_list], list(self.local_starts))
+        self.assertEqual([entry.args[0] for entry in self.native.start.call_args_list], list(self.local_starts))
+
+    def test_unit_search_refuses_a_foreign_relay_instance_before_vacancy_probe(self):
+        self.native.locate_units.side_effect = subject.SecondaryNativeSystem.locate_units
+        foreign = self.system_units / 'orbis-sentinel-recovery-secondary-tailscale@foreign.service'
+        foreign.write_bytes(b'foreign relay instance')
+        with patch.object(subject.retained, '_command', return_value=os.fsencode(self.system_units)):
+            with self.assertRaises(ValueError):
+                self.install()
+        self.native.state.assert_not_called()
+        self.native.ensure_group.assert_not_called()
+        self.assertEqual(foreign.read_bytes(), b'foreign relay instance')
+
     def test_boot_cannot_install_missing_files_or_repair_modified_service(self):
         with self.assertRaises((OSError, ValueError)):
             subject.install_secondary_native(self.package, lambda: None, system=self.native, resume=True)
@@ -260,6 +291,39 @@ class SecondaryInstallTests(unittest.TestCase):
             self.assertEqual(archived.call_args.args[1], binding)
             self.assertTrue(archived.call_args.kwargs['require_launcher'])
             current.assert_not_called()
+
+    def test_current_collector_activates_a_review_that_already_selected_the_older_package(self):
+        retained = {**self.package, 'launcher': '/opt/orbis-sentinel/releases/0.1.0-dev.43/bin/orbis-sentinel'}
+        binding = {**retained['binding'], 'version': '0.1.0-dev.43'}
+        retained['binding'] = binding
+        current = Path('/opt/orbis-sentinel/releases/0.1.0-dev.44')
+        publisher = subject.publisher
+        process = SimpleNamespace(argv=[str(current / 'bin/orbis-sentinel')],
+                                  flags=SimpleNamespace(isolated=True), pycache_prefix=None, dont_write_bytecode=True)
+
+        @contextmanager
+        def selection():
+            yield {'packageBinding': binding}, b'protected launch selection', lambda: None
+
+        @contextmanager
+        def package(*, recovery_binding):
+            self.assertEqual(recovery_binding, binding)
+            yield retained, lambda: None
+
+        local = SimpleNamespace(_package=package, inspect_local_startup_owner=Mock())
+        with (patch.object(publisher, 'sys', process),
+              patch.object(publisher, '__file__', str(current / 'src/orbis_sentinel/host_source_publication.py')),
+              patch.object(publisher, '_activation_lock'),
+              patch.object(publisher, '_producer', side_effect=lambda _pins: publisher._running_from(current)) as check,
+              patch.object(startup, '_held_launch_files', selection),
+              patch.object(startup.retained, 'EdgeInstall', return_value=local),
+              patch.object(subject, 'enable_secondary_native', return_value={'phase': 'tailscale-recovery-listening'}) as start,
+              patch.object(subject, '_register_secondary_boot') as boot,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(subject.run_secondary_install(), 0)
+        check.assert_called_once()
+        self.assertIs(start.call_args.args[0], retained)
+        self.assertIs(boot.call_args.args[0], retained)
 
 
 if __name__ == '__main__':

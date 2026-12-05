@@ -106,6 +106,29 @@ class PublicationTests(unittest.TestCase):
                         mock.call(resource.RLIMIT_NOFILE, (soft, hard)),
                     ])
 
+    def test_secondary_approval_dispatch_holds_bounded_descriptors_and_restores_inherited_limit(self):
+        import resource
+        from orbis_sentinel import recovery_secondary_provision, runtime
+
+        provision, review, pair = ('a' * 64, 'b' * 64, 'c' * 64)
+        inherited, bounded = (1024, 1048576), (4096, 1048576)
+        inputs = ['--approve-secondary-tailscale-recovery',
+                  '--secondary-provision-sha256', provision, '--secondary-review-sha256', review,
+                  '--secondary-pair-sha256', pair]
+        with (mock.patch.object(resource, 'getrlimit', return_value=inherited),
+              mock.patch.object(resource, 'setrlimit') as update):
+            def refused(*args):
+                self.assertEqual(args, ('approve', provision, review, pair))
+                update.assert_called_once_with(resource.RLIMIT_NOFILE, bounded)
+                return 1
+
+            with mock.patch.object(recovery_secondary_provision, 'run_secondary_setup', side_effect=refused):
+                self.assertEqual(runtime.main(inputs), 1)
+            self.assertEqual(update.call_args_list, [
+                mock.call(resource.RLIMIT_NOFILE, bounded),
+                mock.call(resource.RLIMIT_NOFILE, inherited),
+            ])
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='publication-fixture-')
         self.addCleanup(temporary.cleanup)

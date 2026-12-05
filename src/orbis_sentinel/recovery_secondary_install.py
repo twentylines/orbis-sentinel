@@ -129,7 +129,10 @@ def install_secondary_native(package, verify_package, *, system=None, resume=Fal
                 if resume:
                     fail()
                 for unit in plan['units']:
-                    observed = system.state(unit)
+                    # systemd requires an instance for show on a template. The
+                    # unit search above still checks the template and all instances.
+                    probe = unit.replace('@.service', '@orbis-vacancy-probe.service') if unit == relay.SERVICE else unit
+                    observed = system.state(probe)
                     if (observed['LoadState'] != 'not-found' or observed['FragmentPath'] or observed['DropInPaths']
                             or observed['ActiveState'] != 'inactive'):
                         fail()

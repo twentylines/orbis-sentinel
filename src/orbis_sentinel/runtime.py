@@ -444,6 +444,9 @@ def main(argv=None):
                 or not all(hash_value(item) for item in secondary_inputs[:required])):
             parser.error('Choose the secondary recovery command and provide its exact protected receipts.')
         from .recovery_secondary_provision import run_secondary_setup
+        if action == 'approve':
+            with _recovery_writer_descriptors():
+                return run_secondary_setup(action, *secondary_inputs)
         return run_secondary_setup(action, *secondary_inputs)
     if any(item is not None for item in secondary_inputs):
         parser.error('Secondary recovery receipts require a secondary review or approval.')
