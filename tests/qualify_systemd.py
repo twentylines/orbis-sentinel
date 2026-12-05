@@ -38,6 +38,53 @@ def download(url, target, digest, maximum):
     target.chmod(0o600)
 
 
+def qualification_run_mount(scope):
+    entries = []
+    for line in (scope / 'mountinfo').read_text().splitlines():
+        fields, separator, filesystem = line.partition(' - ')
+        fields = fields.split()
+        if len(fields) >= 6 and fields[4] == '/run':
+            assert separator and len(filesystem.split()) == 3
+            entries.append((fields[:6], fields[6:], filesystem.split()))
+    assert len(entries) == 1
+    return entries[0]
+
+
+def share_qualification_run(podman, identity, run):
+    # The credential helper mounts in its own namespace. Only the disposable
+    # container's private tmpfs needs a peer group to receive that mount.
+    containers = json.loads(run([*podman, 'inspect', identity], capture=True))
+    assert len(containers) == 1 and containers[0]['Config']['Labels'].get('io.orbis.qualification') == identity
+    owned = containers[0]
+    container_id, state = owned['Id'], owned['State']
+    pid = state['Pid']
+    assert re.fullmatch(r'[0-9a-f]{64}', container_id) and state['Running'] is True and type(pid) is int and pid > 1
+
+    host = Path('/proc/self')
+    container = Path('/proc') / str(pid)
+    pid_scope, mount_scope = (os.readlink(container / 'ns' / name) for name in ('pid', 'mnt'))
+    assert pid_scope != os.readlink(host / 'ns/pid') and mount_scope != os.readlink(host / 'ns/mnt')
+    host_before = qualification_run_mount(host)
+    mount, propagation, filesystem = qualification_run_mount(container)
+    assert (filesystem[0] == 'tmpfs' and mount[2] != host_before[0][2] and mount[3] == '/'
+            and 'rw' in mount[5].split(','))
+    shared = bool(propagation)
+    if not shared:
+        run([*podman, 'exec', container_id, '/bin/sh', '-eu', '-c',
+             'test "$(readlink /proc/self/ns/pid)" = "$1"; '
+             'test "$(readlink /proc/self/ns/mnt)" = "$2"; '
+             'test "$(cat /proc/1/comm)" = systemd; exec /usr/bin/mount --make-shared /run',
+             'qualification-run-propagation', pid_scope, mount_scope], timeout=10)
+    after_mount, after_propagation, after_filesystem = qualification_run_mount(container)
+    assert (after_mount, after_filesystem) == (mount, filesystem)
+    assert len(after_propagation) == 1 and re.fullmatch(r'shared:[1-9][0-9]*', after_propagation[0])
+    assert not shared or propagation == after_propagation
+    assert qualification_run_mount(host) == host_before
+    assert os.readlink(container / 'ns/mnt') == mount_scope and os.readlink(container / 'ns/pid') == pid_scope
+    print(json.dumps({'qualificationContainerRun': {'before': 'shared' if shared else 'private',
+                                                   'after': 'shared', 'hostUnchanged': True}}, sort_keys=True))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('source', 'work', 'artifact', 'bundle'):
@@ -169,6 +216,8 @@ def main():
             if time.monotonic() >= deadline:
                 raise RuntimeError('The isolated systemd manager did not become ready')
             time.sleep(0.25)
+        if args.native_renewal:
+            share_qualification_run(podman, identity, run)
         result = run([*podman, 'exec', '--env', 'TMPDIR=' + str(BASE / 'tmp'), '--env', 'PYTHONDONTWRITEBYTECODE=1',
                       identity, '/usr/bin/python3', '-I', '-B', str(BASE / 'scenario.py')], timeout=600, capture=True)
         summary = json.loads(result.strip().splitlines()[-1])
