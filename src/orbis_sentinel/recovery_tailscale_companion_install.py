@@ -32,6 +32,11 @@ RECEIPT = 'ownership.json'
 PACKAGE = '.orbis-sentinel-tailscale-companion-package.json'
 RESULT = 'orbis.sentinel-tailscale-companion-install.v1'
 TOKEN = re.compile(r'[a-f0-9]{32}\Z')
+PROFILE_ID = re.compile(r'[a-f0-9]{4}\Z')
+PROFILE_STORE_KEYS = {'favorites': b'favorites', 'service-client-prefs': b'service-client-prefs'}
+NETMAP_KEYS = {b'self', b'msic', b'dns', b'derpmap', b'ssh', b'filter'}
+NETMAP_ITEM = re.compile(rb'(?:peer-[A-Za-z0-9_-]{1,128}|user-(?:0|-?[1-9][0-9]{0,18}))\Z')
+ENCODED_STORE_KEY = re.compile(r'(?:[a-f0-9]{2}){1,127}\Z')
 UNIT_PATH = re.compile(r'/[A-Za-z0-9_./-]+\Z')
 IDENTITY = ('LoadState', 'ActiveState', 'FragmentPath', 'DropInPaths', 'MainPID', 'ControlPID')
 PROFILE = (*IDENTITY, 'NeedDaemonReload', 'Names', 'UnitFileState', 'ExecStart', 'Type', 'User', 'Group',
@@ -274,7 +279,7 @@ class CompanionInstall:
         if _read_fixed(pins, path / RECEIPT, 0o600) != receipt:
             companion.refuse()
         items = set(os.listdir(pins.directory(path, 0o700))) - {RECEIPT}
-        if len(items) > 8:
+        if len(items) > 9:
             companion.refuse()
         if not started:
             if items:
@@ -288,6 +293,8 @@ class CompanionInstall:
                 if name == 'dns-cache':
                     pins.directory(path / name, 0o700)
                 self._data_tree(pins, path / name, depth=0, budget=budget)
+            elif name == 'profile-data':
+                self._profile_data(pins, path / name, budget)
             elif (name in {'tailscaled.state', 'tailscaled.log.conf', 'derpmap.cached.json'}
                   or re.fullmatch(r'tailscaled\.log[12]\.txt', name)):
                 self._data_file(pins, path, name)
@@ -295,15 +302,49 @@ class CompanionInstall:
                 companion.refuse()
 
     @staticmethod
-    def _data_file(pins, path, name):
+    def _data_file(pins, path, name, *, exact_mode=None):
         parent = pins.directory(path)
         with closing_fd(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                                 dir_fd=parent)) as child:
             info = os.fstat(child)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != sessions._OWNER_UID
-                    or info.st_mode & 0o7022 or info.st_nlink != 1 or mount_id(child) != mount_id(parent)
+                    or info.st_mode & 0o7022 or (exact_mode is not None and stat.S_IMODE(info.st_mode) != exact_mode)
+                    or info.st_nlink != 1 or mount_id(child) != mount_id(parent)
                     or seal(info) != seal(os.stat(name, dir_fd=parent, follow_symlinks=False))):
                 companion.refuse()
+
+    @staticmethod
+    def _profile_entries(pins, path, budget):
+        fd = pins.directory(path, 0o700)
+        if mount_id(fd) != mount_id(pins.directory(path.parent)):
+            companion.refuse()
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    companion.refuse()
+                yield entry.name
+
+    def _profile_data(self, pins, path, budget):
+        # The native daemon stores its per-login netmap, favorites and service client preferences here.
+        for profile_id in self._profile_entries(pins, path, budget):
+            if not PROFILE_ID.fullmatch(profile_id):
+                companion.refuse()
+            profile = path / profile_id
+            for name in self._profile_entries(pins, profile, budget):
+                if name != 'netmap-cache' and name not in PROFILE_STORE_KEYS:
+                    companion.refuse()
+                store = profile / name
+                for leaf in self._profile_entries(pins, store, budget):
+                    if not ENCODED_STORE_KEY.fullmatch(leaf):
+                        companion.refuse()
+                    key = bytes.fromhex(leaf)
+                    if name == 'netmap-cache':
+                        if key not in NETMAP_KEYS and not NETMAP_ITEM.fullmatch(key):
+                            companion.refuse()
+                    elif key != PROFILE_STORE_KEYS[name]:
+                        companion.refuse()
+                    self._data_file(pins, store, leaf, exact_mode=0o600)
 
     def _data_tree(self, pins, path, *, depth, budget):
         fd = pins.directory(path)

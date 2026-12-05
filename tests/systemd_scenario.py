@@ -148,7 +148,24 @@ def secondary_accept_yes_socket(systemd, directory):
         port = unused.getsockname()[1]
     service = 'orbis-qualification-secondary-accepted'
     boot = 'orbis-qualification-secondary-boot.service'
+    local = 'orbis-qualification-cold-local-https.service'
     probe = BASE/'accepted-secondary-socket.py'
+    local_ready = BASE/'qualification-local-https-ready'
+    saved_companion = BASE/'qualification-enrolled-companion'
+    profile = saved_companion/'profile-data'/'1ab2'
+    vendor_directories = (saved_companion,*(saved_companion/name for name in ('certs','files','dns-cache')),
+                          profile.parent,profile,*(profile/name for name in ('favorites','service-client-prefs','netmap-cache')))
+    for folder in vendor_directories:
+        folder.mkdir(mode=0o700)
+    vendor_files = {saved_companion/'ownership.json':b'native-companion-fixture', **{
+        saved_companion/name:b'{}' for name in ('tailscaled.state','tailscaled.log.conf','derpmap.cached.json',
+                                              'tailscaled.log1.txt','tailscaled.log2.txt')}, **{
+        profile/folder/key.encode('ascii').hex(): b'{}' for folder,key in (
+            ('favorites','favorites'),('service-client-prefs','service-client-prefs'),('netmap-cache','self'))}}
+    for path,contents in vendor_files.items():
+        with path.open('xb') as stream:
+            stream.write(contents)
+        path.chmod(0o600)
     scope, sibling = (hashlib.sha256(uuid.uuid4().bytes).hexdigest() for _ in range(2))
     host = Path('/var/lib/orbis/state/installations')
     host.mkdir(parents=True, exist_ok=True)
@@ -162,12 +179,14 @@ def secondary_accept_yes_socket(systemd, directory):
     proof.write_bytes(b'native-qualification\n')
     proof.chmod(0o600)
     inode = installation.stat().st_ino
-    script = r'''import os
+    script = r'''from contextlib import closing
+import os
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(sys.argv[1])/'src'))
 from orbis_sentinel.bootstrap_source import PrivateDirectory, PrivateFile
 from orbis_sentinel import recovery_tailscale as tailscale
+from orbis_sentinel import recovery_tailscale_companion_install as companion
 from orbis_sentinel.recovery_worker_provision import _subdirectory
 
 root = Path(sys.argv[3])
@@ -183,6 +202,11 @@ if sys.argv[2] != 'boot':
     with tailscale.inherited_connection(native_accept=True) as connection:
         tailscale._relay_tuple(connection,int(sys.argv[2]))
         connection.sendall(b'accepted-native-connection')
+else:
+    assert Path(sys.argv[5]).is_file(), 'the cold local HTTPS dependency must start before the coordinator'
+    with closing(companion.publication._Pins()) as pins:
+        companion.CompanionInstall(None)._bind_state(pins, Path(sys.argv[6]), b'native-companion-fixture', started=True)
+        pins.verify()
 '''
     templates = directory/'packaging/systemd'
     installed = json.loads((activation.STATE/'installed.json').read_bytes())
@@ -192,6 +216,8 @@ if sys.argv[2] != 'boot':
     plan = secondary_relay.unit_plan(package, port, host_scope=scope)
     relay_body = plan['files'][str(activation.UNITS/secondary_relay.SERVICE)]['body']
     boot_body, _ = secondary_install._boot_plan(package, {'launchSha256': 'a'*64}, host_scope=scope)
+    boot_unit = relay_units._strict_profile(boot_body)[1]['Unit']
+    assert all(secondary_install.LOCAL_HTTPS_SERVICE in boot_unit[directive].split() for directive in ('Wants','After'))
     command = f'/usr/bin/python3 -I -B {probe} {directory}'
     relay_command = f'/usr/bin/python3 -I -B {launcher} {secondary_relay.DISPATCH}'
     boot_command = f'/usr/bin/python3 -I -B {launcher} {secondary_install.BOOT_COMMAND}'
@@ -200,7 +226,10 @@ if sys.argv[2] != 'boot':
         probe: script,
         activation.UNITS/(service+'.socket'): plan['files'][str(activation.UNITS/secondary_relay.SOCKET)]['body'],
         activation.UNITS/(service+'@.service'): relay_body.replace(relay_command, f'{command} {port} {installation} {inode}'),
-        activation.UNITS/boot: boot_body.decode('ascii').replace(boot_command, f'{command} boot {installation} {inode}'),
+        activation.UNITS/boot: boot_body.decode('ascii').replace(secondary_install.LOCAL_HTTPS_SERVICE, local).replace(
+            boot_command, f'{command} boot {installation} {inode} {local_ready} {saved_companion}'),
+        activation.UNITS/local: '[Service]\nType=oneshot\nRemainAfterExit=yes\n'
+                               f'ExecStart=/usr/bin/touch {local_ready}\n',
     }
     started = False
     created = []
@@ -210,7 +239,10 @@ if sys.argv[2] != 'boot':
                 output.write(body)
             created.append(path)
         systemd.run('daemon-reload')
+        assert systemd.run('show','--property=ActiveState','--value',local).strip() == 'inactive'
+        assert not local_ready.exists()
         systemd.run('start',boot)
+        assert systemd.run('show','--property=ActiveState','--value',local).strip() == 'active'
         systemd.run('start',service+'.socket')
         started = True
         with socket.create_connection(('127.0.0.1',port),timeout=10) as connection:
@@ -222,12 +254,21 @@ if sys.argv[2] != 'boot':
     finally:
         if activation.UNITS/boot in created:
             systemd.run('stop',boot)
+        if activation.UNITS/local in created:
+            systemd.run('stop',local)
         if started:
             systemd.run('stop',service+'.socket')
         for path in created:
             assert path.is_file() and path.read_text() == paths[path]
             path.unlink()
         systemd.run('daemon-reload')
+        if local_ready.exists():
+            local_ready.unlink()
+        for path,contents in vendor_files.items():
+            assert path.read_bytes() == contents
+            path.unlink()
+        for folder in reversed(vendor_directories):
+            folder.rmdir()
         proof.unlink()
         record_dir.rmdir()
         installation.rmdir()

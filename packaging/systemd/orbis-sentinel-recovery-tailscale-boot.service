@@ -2,6 +2,7 @@
 Description=Revalidate approved Orbis Sentinel Tailscale recovery at boot
 Wants=network-online.target
 After=network-online.target orbis-sentinel.service orbis-sentinel-recovery-https.socket
+# Secondary recovery starts the reviewed local HTTPS service before observing it.
 StartLimitIntervalSec=600s
 StartLimitBurst=3
 

@@ -35,6 +35,8 @@ BOOT = 'orbis-sentinel-recovery-secondary-boot.service'
 BOOT_INTENT = 'secondary-boot-intent.json'
 BOOT_COMMAND = '--resume-secondary-tailscale-recovery'
 UNIT_SEARCH_PATH = re.compile(r'/[A-Za-z0-9_./-]+')
+LOCAL_HTTPS_SERVICE = 'orbis-sentinel-recovery-https.service'
+BOOT_LOCAL_OWNER = '# Secondary recovery starts the reviewed local HTTPS service before observing it.'
 
 
 def _native_plan(package, selected, launch, review, *, host_scope=None):
@@ -249,6 +251,11 @@ def _boot_plan(package, selected, *, host_scope=None):
     launcher = package['launcher']
     if profile != relay_units.BOOT_PROFILE or not relay_units.LAUNCHER.fullmatch(launcher):
         fail()
+    if BOOT_LOCAL_OWNER in document.splitlines():
+        # Reproduce installed units of older signed packages byte for byte.
+        for directive in ('Wants', 'After'):
+            previous = f"{directive}={profile['Unit'][directive]}\n"
+            document = document.replace(previous, f'{previous.rstrip()} {LOCAL_HTTPS_SERVICE}\n')
     command = f'/usr/bin/python3 -I -B {launcher} {BOOT_COMMAND}'
     body = document.replace('ExecStart=/usr/bin/false', 'ExecStart=' + command).replace(
         'After=network-online.target ', 'After=network-online.target orbis-sentinel-recovery.service ').replace(

@@ -363,6 +363,54 @@ class CompanionWriterTests(TestCase):
             self.apply(activate=True)
         self.assertEqual(self.system.events.count('start'), 1)
 
+    def test_restart_reopens_exact_vendor_profile_caches_without_admitting_foreign_entries(self):
+        self.apply(activate=True)
+
+        def private_file(folder, name):
+            path = folder / name
+            path.write_text('{}')
+            path.chmod(0o600)
+            return path
+
+        for name in ('certs', 'files', 'dns-cache'):
+            (self.state / name).mkdir(mode=0o700)
+        for name in ('tailscaled.state', 'tailscaled.log.conf', 'derpmap.cached.json', 'tailscaled.log1.txt',
+                     'tailscaled.log2.txt'):
+            private_file(self.state, name)
+        profile_root = self.state / 'profile-data'
+        profile = profile_root / '1ab2'
+        profile_root.mkdir(mode=0o700)
+        profile.mkdir(mode=0o700)
+        for name in ('favorites','service-client-prefs','netmap-cache'):
+            (profile / name).mkdir(mode=0o700)
+        existing = private_file(profile/'favorites', b'favorites'.hex())
+        private_file(profile/'service-client-prefs', b'service-client-prefs'.hex())
+        private_file(profile/'netmap-cache', b'self'.hex())
+        private_file(profile/'netmap-cache', b'peer-nInitial'.hex())
+        self.system.stop()
+        self.assertEqual(self.apply(activate=True)['phase'],'companion-socket-ready')
+        self.assertEqual(self.system.events.count('start'),2)
+        self.system.stop()
+
+        for folder,unknown in ((self.state,'foreign-top-level'), (profile_root,'unexpected-profile'),
+                               (profile,'foreign-cache'), (profile/'favorites',b'foreign-leaf'.hex()),
+                               (profile/'netmap-cache',b'unrecognized-key'.hex())):
+            with self.subTest(category=unknown):
+                unrelated = private_file(folder,unknown)
+                with self.assertRaises(ValueError):
+                    self.apply(activate=True)
+                self.assertEqual(unrelated.read_text(),'{}')
+                unrelated.unlink()
+        existing.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.apply(activate=True)
+        existing.unlink()
+        existing.symlink_to(self.native_state/'tailscaled.state')
+        with self.assertRaises((OSError,ValueError)):
+            self.apply(activate=True)
+        existing.unlink()
+        self.assertEqual(self.system.events.count('start'),2)
+
     def test_systemd_namespace_rejects_alias_dependency_and_dropin(self):
         system = install.CompanionSystem(self.units, self.running)
         with mock.patch.object(install, '_command', return_value=str(self.units).encode()):

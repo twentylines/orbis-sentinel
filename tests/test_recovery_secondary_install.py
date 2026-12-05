@@ -106,6 +106,16 @@ class SecondaryInstallTests(unittest.TestCase):
             self.assertEqual(profile['InaccessiblePaths'], '-/run/docker.sock -/run/orbis')
             self.assertEqual(profile['TemporaryFileSystem'], '/var/lib/orbis:ro')
             self.assertEqual(profile['BindReadOnlyPaths'], f'{scope}:{scope}:norbind')
+        boot_order = relay_units._strict_profile(boot_body)[1]['Unit']
+        self.assertIn('orbis-sentinel-recovery-https.service', boot_order['Wants'].split())
+        self.assertIn('orbis-sentinel-recovery-https.service', boot_order['After'].split())
+        former = {**self.package, 'relayTemplates': {**self.package['relayTemplates'], relay_units.BOOT:
+                  self.package['relayTemplates'][relay_units.BOOT].replace((subject.BOOT_LOCAL_OWNER+'\n').encode(),b'')}}
+        prior_body, _ = subject._boot_plan(former, selected, host_scope=self.host_scope)
+        prior_order = relay_units._strict_profile(prior_body)[1]['Unit']
+        self.assertNotIn('orbis-sentinel-recovery-https.service', prior_order['Wants'].split())
+        self.assertNotIn('orbis-sentinel-recovery-https.service', prior_order['After'].split())
+        self.assertIn('orbis-sentinel-recovery-https.socket', prior_order['After'].split())
         self.assertNotEqual(subject._boot_plan(self.package, selected, host_scope='3' * 64)[1], boot_record)
         legacy, _ = subject._boot_plan(older, selected)
         self.assertNotIn(b'BindReadOnlyPaths', legacy)
