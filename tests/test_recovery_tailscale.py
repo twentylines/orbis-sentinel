@@ -43,6 +43,15 @@ def policy():
     return {'groups': {'group:recovery': sorted(ADMINS)}, 'grants': [grant]}
 
 
+def policy_devices():
+    return [
+        {'user': login, 'nodeId': f'nPolicyTest{index}', 'nodeKey': 'nodekey:' + str(index) * 64,
+         'authorized': True, 'isExternal': False,
+         'addresses': [f'100.64.2.{index}', f'fd7a:115c:a1e0::a{index}']}
+        for index, login in enumerate((ADMIN, SECOND_ADMIN, DENIED, ADMIN), start=1)
+    ]
+
+
 def status():
     addresses = [IPV4, IPV6]
     return {
@@ -166,25 +175,73 @@ class TailnetPolicyTests(TestCase):
         value['nodeAttrs'] = [{'target': ['tag:unrelated'], 'attr': ['funnel']}]
         self.verify(value)
 
-    def test_live_policy_shape_compares_both_snapshots_and_tests_each_identity_and_address(self):
+    def test_live_policy_uses_each_owned_source_with_only_same_family_destinations(self):
         body = encoded(policy())
-        responses = [(body, 'revision-one'), (b'', None), (body, 'revision-one')]
-        with mock.patch.object(tailscale, '_policy_api', side_effect=responses) as api:
+        devices = policy_devices()
+        owner_by_address = {item: device['user'] for device in devices for item in device['addresses']}
+        tested = []
+
+        def validator(tailnet, token, method, tests=None):
+            if method == 'GET':
+                return body, 'revision-one'
+            self.assertEqual((tailnet, token, method), (CONFIG['tailnet'], 'fixture', 'POST'))
+            requests = json.loads(tests)
+            for request in requests:
+                source = request['src']
+                # The live provider can represent a login with IPv4, causing a
+                # login-based IPv6 positive to fail even with a valid policy.
+                if source not in owner_by_address:
+                    return b'{"message":"test(s) failed"}', None
+                action = 'accept' if owner_by_address[source] in ADMINS else 'deny'
+                family = ip_address(source).version
+                self.assertEqual(request, {'src': source, 'proto': 'tcp', action: [
+                    f'{IPV4}:{PORT}' if family == 4 else f'[{IPV6}]:{PORT}',
+                ]})
+                tested.append(source)
+            return b'', None
+
+        refreshed = [{**value, 'lastSeen': 'later'} for value in reversed(devices)]
+        responses = [(encoded({'devices': snapshot}), None) for snapshot in (devices, refreshed)]
+        with (mock.patch.object(tailscale, '_control_request', side_effect=responses) as inventory,
+              mock.patch.object(tailscale, '_policy_api', side_effect=validator) as api):
             result = tailscale._verify_active_policy(CONFIG, 'fixture', ADDRESSES, PORT, ADMINS, {DENIED})
         self.assertEqual(result, digest(body))
-        validation = api.call_args_list[1].args
-        self.assertEqual(validation[:3], (CONFIG['tailnet'], 'fixture', 'POST'))
-        destinations = [f'{IPV4}:{PORT}', f'[{IPV6}]:{PORT}']
-        self.assertEqual(json.loads(validation[3]), [
-            {'src': ADMIN, 'proto': 'tcp', 'accept': destinations},
-            {'src': SECOND_ADMIN, 'proto': 'tcp', 'accept': destinations},
-            {'src': DENIED, 'proto': 'tcp', 'deny': destinations},
-        ])
+        self.assertCountEqual(tested, owner_by_address.keys())
+        self.assertEqual([call.args[2] for call in api.call_args_list], ['GET', 'POST', 'GET'])
+        expected = mock.call('fixture', 'GET', 'tailnet/example.test/devices?fields=all', limit=tailscale.MAX_POLICY)
+        self.assertEqual(inventory.call_args_list, [expected, expected])
+
+    def test_live_policy_refuses_provider_errors_and_changed_policy_or_device_ownership(self):
+        body = encoded(policy())
+        devices = policy_devices()
+        changed = policy_devices()
+        changed[0]['nodeKey'] = 'nodekey:' + 'b' * 64
+        inventory = (encoded({'devices': devices}), None)
         for failed in ([(body, 'a'), (b'{"message":"test(s) failed"}', None)],
                        [(body, 'a'), (b'', None), (body, 'b')],
                        [(body, None)]):
-            with mock.patch.object(tailscale, '_policy_api', side_effect=failed), self.assertRaises(ValueError):
+            with (mock.patch.object(tailscale, '_control_request', return_value=inventory),
+                  mock.patch.object(tailscale, '_policy_api', side_effect=failed), self.assertRaises(ValueError)):
                 tailscale._verify_active_policy(CONFIG, 'fixture', ADDRESSES, PORT, ADMINS, {DENIED})
+        with (mock.patch.object(tailscale, '_control_request', side_effect=[inventory, (encoded({'devices': changed}), None)]),
+              mock.patch.object(tailscale, '_policy_api', side_effect=[(body, 'a'), (b'', None)]),
+              self.assertRaisesRegex(ValueError, 'ownership changed')):
+            tailscale._verify_active_policy(CONFIG, 'fixture', ADDRESSES, PORT, ADMINS, {DENIED})
+
+    def test_live_policy_requires_eligible_sources_and_unique_addresses_for_every_role_and_family(self):
+        body = encoded(policy())
+        devices = policy_devices()
+        for device_change in (
+                {'addresses': [devices[2]['addresses'][0]]},
+                {'addresses': [devices[0]['addresses'][0], devices[2]['addresses'][1]]},
+                {'authorized': False}, {'isExternal': True}, {'tags': ['tag:client']}, {'nodeKey': None}):
+            changed = [*devices[:2], {**devices[2], **device_change}, devices[3]]
+            inventory = (encoded({'devices': changed}), None)
+            with (self.subTest(device_change=device_change),
+                  mock.patch.object(tailscale, '_control_request', return_value=inventory),
+                  mock.patch.object(tailscale, '_policy_api', return_value=(body, 'a')) as api, self.assertRaises(ValueError)):
+                tailscale._verify_active_policy(CONFIG, 'fixture', ADDRESSES, PORT, ADMINS, {DENIED})
+            self.assertEqual(api.call_args_list, [mock.call(CONFIG['tailnet'], 'fixture', 'GET')])
 
 
 class TailnetPolicyCredentialTests(TestCase):

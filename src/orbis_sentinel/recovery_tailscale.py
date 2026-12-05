@@ -670,6 +670,38 @@ def _policy_api(tailnet, token, action, body=None):
     return _control_request(token, action, endpoint, limit=MAX_POLICY, body=body)
 
 
+def _policy_source_devices(tailnet, token, logins, recovery_addresses):
+    endpoint = 'tailnet/' + quote(tailnet, safe='') + '/devices?fields=all'
+    body, _ = _control_request(token, 'GET', endpoint, limit=MAX_POLICY)
+    sources = {login: {} for login in logins}
+    seen = set()
+    for device in _array(decode(body).get('devices')):
+        device = _mapping(device)
+        addresses = set()
+        for value in _array(device.get('addresses', [])):
+            if type(value) is not str or '%' in value:
+                _refuse('Tailscale supplied an invalid device address.')
+            try:
+                address = ip_address(value)
+            except ValueError:
+                _refuse('Tailscale supplied an invalid device address.')
+            if address in seen:
+                _refuse('Tailscale supplied conflicting device address ownership.')
+            seen.add(address)
+            addresses.add(address)
+        login = device.get('user')
+        if (type(login) is not str or login not in logins or device.get('authorized') is not True
+                or device.get('isExternal') is not False or device.get('tags') not in (None, [])):
+            continue
+        identity = (device.get('nodeId'), device.get('nodeKey'))
+        if (not _matches(NODE_ID, identity[0]) or not _matches(NODE_KEY, identity[1])
+                or addresses.intersection(recovery_addresses)
+                or any(not any(address in network for network in TCP_NETS) for address in addresses)):
+            _refuse('Tailscale could not confirm the policy test device identity.')
+        sources[login].update(dict.fromkeys(addresses, identity))
+    return sources
+
+
 def _verify_active_policy(config, token, addresses, port, administrators, denied):
     tailnet = config['tailnet']
     policy_bytes, etag = _policy_api(tailnet, token, 'GET')
@@ -677,13 +709,27 @@ def _verify_active_policy(config, token, addresses, port, administrators, denied
         _refuse('The active tailnet policy revision could not be verified.')
     verify_policy(decode(policy_bytes), addresses=addresses, tag=config['tag'], port=port,
                   administrators=administrators)
-    destinations = sorted(f'[{address}]:{port}' if address.version == 6 else f'{address}:{port}'
-                          for address in addresses)
-    tests = [{'src': login, 'proto': 'tcp', expectation: destinations}
-             for expectation, users in (('accept', administrators), ('deny', denied)) for login in sorted(users)]
+    logins = administrators | denied
+    sources = _policy_source_devices(tailnet, token, logins, addresses)
+    destinations = {}
+    for address in sorted(addresses, key=str):
+        destination = f'[{address}]:{port}' if address.version == 6 else f'{address}:{port}'
+        destinations.setdefault(address.version, []).append(destination)
+    # The provider can pick an IPv4 representative for a login-based test.
+    # Bind each source to its verified owner and test only within its IP family.
+    tests = []
+    for expectation, users in (('accept', administrators), ('deny', denied)):
+        for login in sorted(users):
+            if not destinations.keys() <= {address.version for address in sources[login]}:
+                _refuse('Tailscale could not verify a policy test device for each recovery IP family.')
+            for source in sorted(sources[login], key=str):
+                if source.version in destinations:
+                    tests.append({'src': str(source), 'proto': 'tcp', expectation: destinations[source.version]})
     outcome, _ = _policy_api(tailnet, token, 'POST', encoded(tests))
     if outcome:
         _refuse('The current Tailscale policy failed a recovery access check.')
+    if _policy_source_devices(tailnet, token, logins, addresses) != sources:
+        _refuse('Tailscale policy test device ownership changed during verification.')
     if _policy_api(tailnet, token, 'GET') != (policy_bytes, etag):
         _refuse('The active tailnet policy changed during verification.')
     return digest(policy_bytes)
