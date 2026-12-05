@@ -77,6 +77,64 @@ def cli(record, workspace):
     return value
 
 
+def secondary_broker_capacity(directory, record):
+    """Use the product's retained package reader under systemd's actual limits."""
+    program = '''from contextlib import closing
+import errno
+import json
+from pathlib import Path
+import resource
+import sys
+base = Path(sys.argv[1])
+action = sys.argv[2]
+sys.argv[0] = str(base / 'bin/orbis-sentinel')
+sys.path.insert(0, str(base / 'src'))
+from orbis_sentinel import host_source_publication as publisher
+from orbis_sentinel import recovery_https_install as retained
+from orbis_sentinel import recovery_secondary_broker as broker
+from orbis_sentinel.bootstrap_source import PrivateDirectory
+
+installed = json.loads((publisher.STATE / 'installed.json').read_bytes())
+binding = retained._edge_package_binding(installed)
+if action == 'prepare':
+    with closing(publisher._Pins()) as pins:
+        evidence = publisher._producer(pins)
+    retained._make_protected_directory(retained.STATE, private=True)
+    with PrivateDirectory(retained.STATE) as root:
+        retained._retain_runtime(root, {'producer': evidence, 'binding': binding})
+    unit = broker.plan(sys.argv[0], binding['packageSha256'])
+    service = unit['files'][broker.UNIT_DIRECTORY + '/' + broker.SERVICE]['body']
+    limits = [line.split('=', 1)[1] for line in service.splitlines() if line.startswith('LimitNOFILE=')]
+    assert len(limits) == 1
+    print(json.dumps({'limit': int(limits[0]), 'expectedFiles': len(installed['files'])}))
+else:
+    assert action == 'verify'
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with closing(publisher._Pins()) as pins:
+        try:
+            evidence = retained._retained_runtime(pins, binding, require_launcher=True)
+        except OSError as error:
+            assert error.errno == errno.EMFILE
+            verified = False
+        else:
+            assert evidence['installation'] == installed
+            verified = True
+        print(json.dumps({'soft': soft, 'hard': hard, 'verified': verified, 'pins': len(pins.files)}))
+'''
+    environment = {'PATH': os.defpath, 'TMPDIR': str(BASE / 'tmp'), 'PYTHONDONTWRITEBYTECODE': '1'}
+    python = [sys.executable, '-I', '-B', '-c', program, str(directory)]
+    assert request('status')['components']['sentinel']['installedVersion'] == record['version']
+    planned = json.loads(subprocess.check_output([*python, 'prepare'], env=environment, timeout=15))
+    for limit, expected in ((64, False), (planned['limit'], True)):
+        result = subprocess.check_output(['/usr/bin/systemd-run', '--wait', '--pipe', '--quiet', '--collect',
+                                          f'--property=LimitNOFILE={limit}', *python, 'verify'],
+                                         env=environment, timeout=40)
+        observed = json.loads(result)
+        assert (observed['soft'], observed['hard'], observed['verified']) == (limit, limit, expected), observed
+        if expected:
+            assert observed['pins'] >= planned['expectedFiles'] > 64
+
+
 def signed_lease_roundtrip(old, new):
     """A real parent lock spans separate verified activation/return children."""
     original = (activation.STATE / 'installed.json').read_bytes()
@@ -542,6 +600,7 @@ def main():
     assert all(observed[key] == service[key] for key in ('MainPID', 'InvocationID', 'ControlGroup'))
     activation._ready(systemd, new['version'])
     current_directory = activation.ROOT / 'releases' / new['version']
+    secondary_broker_capacity(current_directory, new)
     current_files = snapshot(current_directory)
     adapter = subprocess.run([sys.executable, '-I', '-B', str(BASE / 'orbis-sentinel-install.py'),
         '--state-dir', str(BASE / 'orbis-state')], capture_output=True, timeout=300,
@@ -615,7 +674,7 @@ def main():
                   'managed-independent-progress-profile-loaded', 'signed-collector-retry-preserves-independent-progress',
                   'independent-progress-with-stalled-host', 'unreviewed-independent-profile-change-refused',
                   'independent-progress-clears-after-supervisor-stop',
-                  'supervisor-stop'],
+                  'secondary-proof-broker-retained-descriptor-capacity', 'supervisor-stop'],
         'oldVersion': old['version'], 'newVersion': new['version'],
         'orbisAdapterSource': '9e8f9f5bce1a7e8a3a7ee1d0070dbcd20228684f',
         'publisherVerification': 'real', 'systemd': 'real', 'healthFaultOnly': 'explicit injection',

@@ -35,6 +35,8 @@ def plan(launcher, package_sha256):
             or str(PurePosixPath(launcher)) != launcher or not hash_value(package_sha256)):
         fail()
     argv = ['/usr/bin/python3', '-I', '-B', launcher, DISPATCH]
+    # The proof holds signed package files and their parent directories across
+    # nested rechecks. Give only this broker the protected writer's FD budget.
     service = (
         '[Unit]\nDescription=Orbis Sentinel secondary recovery proof broker\n'
         f'BindsTo={SOCKET}\nAfter={SOCKET}\n'
@@ -49,7 +51,7 @@ def plan(launcher, package_sha256):
         'RestrictAddressFamilies=AF_UNIX\nIPAddressDeny=any\n'
         'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE\n'
         'RestrictSUIDSGID=yes\nRestrictRealtime=yes\nLockPersonality=yes\n'
-        'MemoryDenyWriteExecute=yes\nMemoryMax=128M\nTasksMax=16\nLimitNOFILE=64\n'
+        'MemoryDenyWriteExecute=yes\nMemoryMax=128M\nTasksMax=16\nLimitNOFILE=4096\n'
     )
     listener = (
         '[Unit]\nDescription=Orbis Sentinel secondary recovery proof socket\n\n'

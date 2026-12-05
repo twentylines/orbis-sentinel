@@ -34,7 +34,8 @@ class SecondaryBrokerTests(unittest.TestCase):
             self.assertIn(value + '\n', listener)
         for value in ('BindsTo=' + broker.SOCKET, 'After=' + broker.SOCKET, 'Sockets=' + broker.SOCKET,
                       'Type=exec', 'User=root', 'Group=root', 'NonBlocking=yes', 'StandardInput=null',
-                      'RestrictAddressFamilies=AF_UNIX', f'ExecStart={" ".join(plan["execStart"])}'):
+                      'RestrictAddressFamilies=AF_UNIX', 'LimitNOFILE=4096',
+                      f'ExecStart={" ".join(plan["execStart"])}'):
             self.assertIn(value + '\n', service)
         self.assertNotIn('orbis-sentinel-recovery-secondary-https.service', service)
         self.assertFalse(plan['automaticStart'])
