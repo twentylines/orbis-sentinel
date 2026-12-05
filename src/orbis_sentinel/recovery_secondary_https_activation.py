@@ -158,22 +158,34 @@ def hold_secondary_https_process(staged, plan, approved_unit_plan_sha256, verify
             or plan.get('schema') != units.SCHEMA or not hash_value(approved_unit_plan_sha256)
             or not callable(verify_package)):
         fail()
+    public = profile(encoded({'schema': PROFILE, 'origin': staged.origin, 'bind': TAILSCALE_BIND,
+                              'allow': '127.0.0.0/8', 'upstreamPort': staged.upstream_port}))
+    listener = plan.get('listen')
+    if (digest(encoded(public)) != staged.profile_sha256 or plan.get('profileSha256') != staged.profile_sha256
+            or plan.get('publicGeneration') != staged.generation
+            or type(listener) is not dict or listener.get('address') != public['bind']
+            or listener.get('port') != urlsplit(public['origin']).port
+            or plan.get('namespace') != {name: str(value) for name, value in asdict(staged.namespace).items()}):
+        fail()
+    with _hold_native_secondary_process(plan, approved_unit_plan_sha256, verify_package, staged.verify,
+                                        system=system) as process:
+        yield process
+
+
+@contextmanager
+def _hold_native_secondary_process(plan, approved_unit_plan_sha256, verify_package, verify_inputs, *, system=None):
+    """Observe installed process identity without making a public TLS claim."""
+    publisher._root()
     plan_sha = digest(encoded(plan))
     if plan_sha != approved_unit_plan_sha256:
         fail()
     broker = plan.get('proofBroker')
     if broker is not None and broker != proof.broker_contract():
         fail()
-    public = profile(encoded({'schema': PROFILE, 'origin': staged.origin, 'bind': TAILSCALE_BIND,
-                              'allow': '127.0.0.0/8', 'upstreamPort': staged.upstream_port}))
-    if (digest(encoded(public)) != staged.profile_sha256 or plan.get('profileSha256') != staged.profile_sha256
-            or plan.get('publicGeneration') != staged.generation
-            or plan.get('namespace') != {name: str(value) for name, value in asdict(staged.namespace).items()}):
-        fail()
     if system is None:
         system = SecondaryHttpsSystem()
-    unit = staged.namespace
-    address, port = public['bind'], urlsplit(public['origin']).port
+    unit = namespace(NAME)
+    address, port = plan['listen']['address'], plan['listen']['port']
     launcher = plan['package']['launcher']
     argv = ['/usr/bin/python3', '-I', '-B', launcher, units.DISPATCH]
     command = ' '.join(argv) if type(launcher) is str and LAUNCHER.fullmatch(launcher) is not None else None
@@ -200,7 +212,7 @@ def hold_secondary_https_process(staged, plan, approved_unit_plan_sha256, verify
             pins.verify()
 
     def manager_snapshot():
-        staged.verify()
+        verify_inputs()
         verify_installed()
         socket_facts = system.show(unit.socket, tuple(socket_expected))
         service = system.show(unit.service, (*service_expected, 'ExecStart', 'MainPID', 'InvocationID', 'ControlGroup'))

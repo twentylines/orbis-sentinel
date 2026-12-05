@@ -56,10 +56,11 @@ def _native_plan(package, selected, launch, review, *, host_scope=None):
 
 class SecondaryNativeSystem:
     @staticmethod
-    def locate_units(plan):
+    def locate_units(plan, *, unit_root=None):
+        unit_root = retained.UNIT_ROOT if unit_root is None else unit_root
         paths = retained._command(retained.SYSTEMCTL, 'show', '--no-pager',
                                   '--property=UnitPath', '--value').decode('ascii').split()
-        if (not 0 < len(paths) <= 32 or str(retained.UNIT_ROOT) not in paths
+        if (not 0 < len(paths) <= 32 or str(unit_root) not in paths
                 or any(not UNIT_SEARCH_PATH.fullmatch(item) or '..' in Path(item).parts for item in paths)):
             fail()
         names = set(plan['units'])
@@ -77,7 +78,7 @@ class SecondaryNativeSystem:
                     name = child.name
                     related = name.removesuffix('.d') in names or (
                         name.startswith(stems) and name.endswith(('.service', '.service.d')))
-                    if related and (folder != retained.UNIT_ROOT or str(child.path) not in allowed):
+                    if related and (folder != unit_root or str(child.path) not in allowed):
                         fail()
 
     @staticmethod
@@ -105,6 +106,10 @@ class SecondaryNativeSystem:
     @staticmethod
     def start(unit):
         retained._command(retained.SYSTEMCTL, 'start', unit)
+
+    @staticmethod
+    def stop(unit):
+        retained._command(retained.SYSTEMCTL, 'stop', unit)
 
 
 def install_secondary_native(package, verify_package, *, system=None, resume=False, host_scope=None):
@@ -211,7 +216,7 @@ def enable_secondary_native(package, verify_package, inspect_primary, *, system=
         primary = retained.LocalRecoveryPredecessor(**review['localPredecessor'])
         with hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'],
                                          primary, lambda: _require_local_owner(primary, inspect_primary),
-                                         verify_public=True) as staged:
+                                         verify_public=True, selected=True) as staged:
             # The existing paired worker reconciles the selected secondary listener.
             deadline = time.monotonic() + 8
             while True:

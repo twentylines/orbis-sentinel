@@ -86,7 +86,8 @@ def read_secondary_status(package, verify_package, inspect_primary, *, system=No
             primary = retained.LocalRecoveryPredecessor(**review['localPredecessor'])
             with (hold_active(verify_current) as admission, closing(publisher._Pins()) as pins,
                   hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'],
-                      primary, lambda: _require_local_owner(primary, inspect_primary), verify_public=True) as staged):
+                      primary, lambda: _require_local_owner(primary, inspect_primary), verify_public=True,
+                      selected=True) as staged):
                 if (staged.origin != admission.origin or staged.certificate_sha256 != launch['publicCertificateSha256']
                         or any(retained._read_fixed(pins, Path(file), 0o644) != item['body'].encode('ascii')
                                for file, item in plan['files'].items())):

@@ -184,7 +184,7 @@ class CompanionWriterTests(TestCase):
 
         with (mock.patch.object(install, 'STATE', self.state), mock.patch.object(install, 'UNIT_ROOT', self.units),
               mock.patch.object(install.CompanionInstall, '__init__', initialize_writer),
-              mock.patch.object(install, '_retained_runtime', return_value={'installation': {'version': version}}),
+              mock.patch.object(install, '_retained_runtime', return_value={'installation': {'version': version}}) as retained,
               mock.patch.object(install, '_edge_package_binding', return_value=binding),
               mock.patch.object(companion, 'hold_approved_binary', hold_binary)):
             self.system.events.clear()
@@ -196,6 +196,26 @@ class CompanionWriterTests(TestCase):
             self.system.events.clear()
             install.resume_companion(self.writer.edge, INSTALLATION)
             self.assertEqual(self.system.events, ['environment', 'start', 'peer'])
+            descriptor = os.open(self.units, os.O_RDONLY)
+            poll = mock.Mock()
+            poll.poll.return_value = []
+            self.system.events.clear()
+            with (mock.patch.object(install, 'CompanionSystem', return_value=self.system),
+                  mock.patch.object(install.os, 'pidfd_open', return_value=descriptor, create=True) as process,
+                  mock.patch.object(install.select, 'poll', return_value=poll)):
+                with self.assertRaises(ValueError), install.hold_running_companion('f' * 64):
+                    self.fail('An unrelated installation held the companion')
+                process.assert_not_called()
+                with install.hold_running_companion(INSTALLATION) as (pid, verify):
+                    self.assertEqual(pid, 1337)
+                    verify()
+                    poll.poll.return_value = [(descriptor, install.select.POLLIN)]
+                    with self.assertRaises(ValueError):
+                        verify()
+                    poll.poll.return_value = []
+                process.assert_called_once_with(1337)
+            self.assertEqual(retained.call_args.kwargs, {'require_launcher': False})
+            self.assertEqual(self.system.events, ['peer', 'peer', 'peer'])
 
     def test_install_and_replay_are_inactive_and_exact(self):
         installed = self.apply()

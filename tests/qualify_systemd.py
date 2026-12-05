@@ -44,6 +44,8 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     for name in ('sha256', 'version', 'source-commit'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--native-renewal', action='store_true',
+                        help='exercise the signed build’s dedicated TLS health worker')
     args = parser.parse_args()
     assert sys.platform.startswith('linux') and os.getuid() == os.geteuid() == 0
     source = args.source.resolve(strict=True)
@@ -96,8 +98,9 @@ def main():
     run(['/usr/bin/dpkg-deb', '-x', packages[0], tools / 'extracted'])
     environment['DEBOOTSTRAP_DIR'] = str(tools / 'extracted/usr/share/debootstrap')
     rootfs = work / 'rootfs'
+    components = 'systemd-sysv,python3,ca-certificates' + (',openssl' if args.native_renewal else '')
     run([tools / 'extracted/usr/sbin/debootstrap', '--arch=amd64', '--variant=minbase',
-         '--include=systemd-sysv,python3,ca-certificates',
+         '--include=' + components,
          '--keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg',
          'noble', rootfs, 'https://archive.ubuntu.com/ubuntu'], timeout=600)
     inside = rootfs / str(BASE).lstrip('/')
@@ -108,6 +111,9 @@ def main():
         shutil.copyfile(source / 'packaging' / name, inside / 'source/packaging' / name)
         (inside / 'source/packaging' / name).chmod(0o644)
     shutil.copyfile(source / 'tests/systemd_scenario.py', inside / 'scenario.py')
+    if args.native_renewal:
+        shutil.copyfile(source / 'tests/systemd_native_renewal.py', inside / 'native_renewal.py')
+        (inside / 'native_renewal.py').chmod(0o644)
     download('https://raw.githubusercontent.com/twentylines/orbis/' + ORBIS_ADAPTER_COMMIT + '/scripts/orbis-sentinel-install.py',
              inside / 'orbis-sentinel-install.py', ORBIS_ADAPTER_SHA256, 1024 * 1024)
     gh = Path(shutil.which('gh', path=os.defpath)).resolve(strict=True)
@@ -121,7 +127,8 @@ def main():
     url = 'https://github.com/twentylines/orbis-sentinel/releases/download/v' + OLD['version'] + '/' + filename
     download(url, inside / 'old.tar.gz', OLD['sha256'], 72 * 1024 * 1024)
     download(url + '.sigstore.json', inside / 'old.sigstore.json', OLD['bundleSha256'], 4 * 1024 * 1024)
-    inputs = {'old': {**OLD, 'artifact': 'old.tar.gz', 'bundle': 'old.sigstore.json'},
+    inputs = {'nativeRenewal': args.native_renewal,
+              'old': {**OLD, 'artifact': 'old.tar.gz', 'bundle': 'old.sigstore.json'},
               'new': {'artifact': 'new.tar.gz', 'bundle': 'new.sigstore.json', 'version': args.version,
                       'sha256': args.sha256, 'sourceCommit': args.source_commit}}
     (inside / 'inputs.json').write_text(json.dumps(inputs))
@@ -147,6 +154,7 @@ def main():
         network_created = True
         run([*podman, 'run', '--detach', '--name', identity, '--hostname', 'sentinel-qualification',
              '--label', 'io.orbis.qualification=' + identity, '--cap-add=SYS_ADMIN',
+             *(['--cap-add=SYS_PTRACE'] if args.native_renewal else []),
              '--security-opt=seccomp=unconfined', '--security-opt=apparmor=unconfined', '--systemd=always',
              '--cgroupns=private', '--network', identity, '--log-driver=k8s-file',
              '--log-opt', 'path=' + str(work / 'container.log'), '--rootfs', rootfs, '/sbin/init'])
@@ -164,6 +172,11 @@ def main():
                       identity, '/usr/bin/python3', '-I', '-B', str(BASE / 'scenario.py')], timeout=600, capture=True)
         summary = json.loads(result.strip().splitlines()[-1])
         assert summary['passed'] is True
+        if args.native_renewal:
+            renewal = summary['nativeRenewalHealth']
+            assert renewal['scope'] == 'signed-health-worker-with-synthetic-root-approval'
+            assert renewal['realSystemdSocket'] is True
+            assert renewal['ordinaryPostSwitchRouteAccepted'] is False
         (work / 'result.json').write_text(json.dumps(summary, indent=2))
         print(json.dumps(summary, sort_keys=True))
     finally:

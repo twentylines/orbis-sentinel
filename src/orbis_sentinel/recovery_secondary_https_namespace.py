@@ -89,24 +89,26 @@ def _verify_public_chain(chain, hostname):
 
 
 @contextmanager
-def hold_staged_secondary_https(name, generation, stage_sha256, predecessor, verify_primary, *, verify_public=False):
+def hold_staged_secondary_https(name, generation, stage_sha256, predecessor, verify_primary, *,
+                                verify_public=False, selected=False):
     """Check a private staging receipt against actual bytes and local predecessor.
 
     The expected stage digest identifies a preparatory Root record, not a
     fabricated completed HTTPS activation receipt. Public trust may be checked
     against the system CA store before a review of provider ownership and activation.
+    An already selected certificate remains eligible through its actual expiry.
     """
     publisher._root()
-    selected = namespace(name)
+    scope = namespace(name)
     if (not hash_value(generation) or not hash_value(stage_sha256)
             or type(predecessor) is not retained.LocalRecoveryPredecessor
-            or not callable(verify_primary) or type(verify_public) is not bool):
+            or not callable(verify_primary) or type(verify_public) is not bool or type(selected) is not bool):
         fail()
     primary = asdict(predecessor)
     if not all(hash_value(value) for value in primary.values()):
         fail()
     active = False
-    with (PrivateDirectory(selected.state) as root, _subdirectory(root, 'generations') as generations,
+    with (PrivateDirectory(scope.state) as root, _subdirectory(root, 'generations') as generations,
           _subdirectory(generations, generation) as directory,
           PrivateFile(directory, 'stage.json', 4096) as staged,
           PrivateFile(directory, 'profile.json', 2048) as profile_source,
@@ -145,7 +147,7 @@ def hold_staged_secondary_https(name, generation, stage_sha256, predecessor, ver
             verify()
             hostname = urlsplit(public['origin']).hostname
             retained._leaf_scope(retained._certificates(chain.body)[0], hostname)
-            retained._ssl('x509', '-noout', '-checkend', '86400', value=chain.body)
+            retained._ssl('x509', '-noout', '-checkend', '0' if selected else '86400', value=chain.body)
             # This existing reader checks canonical profile/facts, exact leaf,
             # chain, key correspondence, expiry metadata and TLS context loading.
             # It creates no derived certificate files and changes no selector.
@@ -156,7 +158,7 @@ def hold_staged_secondary_https(name, generation, stage_sha256, predecessor, ver
             if verify_public:
                 _verify_public_chain(chain.body, hostname)
             verify()
-            result = StagedSecondaryHttps(selected, generation, predecessor.installation_id,
+            result = StagedSecondaryHttps(scope, generation, predecessor.installation_id,
                                          public['origin'], public['upstreamPort'], stage_sha256,
                                          digest(profile_source.body), facts['certificateSha256'],
                                          facts['chainSha256'], facts['leafExpiresAtSec'],

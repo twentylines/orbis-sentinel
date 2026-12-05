@@ -742,6 +742,13 @@ def main():
     current_directory = activation.ROOT / 'releases' / new['version']
     secondary_broker_capacity(current_directory, new)
     secondary_accept_yes_socket(systemd, current_directory)
+    renewal = None
+    if inputs.get('nativeRenewal') is True:
+        sys.path.insert(0, str(BASE))
+        from native_renewal import verify_native_health_release
+
+        renewal = verify_native_health_release(BASE, current_directory, new, systemd, activation)
+        activation._ready(systemd, new['version'])
     current_files = snapshot(current_directory)
     adapter = subprocess.run([sys.executable, '-I', '-B', str(BASE / 'orbis-sentinel-install.py'),
         '--state-dir', str(BASE / 'orbis-state')], capture_output=True, timeout=300,
@@ -822,6 +829,7 @@ def main():
         'orbisAdapterSource': '9e8f9f5bce1a7e8a3a7ee1d0070dbcd20228684f',
         'publisherVerification': 'real', 'systemd': 'real', 'healthFaultOnly': 'explicit injection',
         'observerHost': 'disposable-placeholder', 'upgradeObserver': 'disposable-supervisor-placeholder',
+        **({'nativeRenewalHealth': renewal} if renewal is not None else {}),
         'installedRecoveryAccepted': 0,
         'retainedOldFiles': len(old_files)}, sort_keys=True))
 

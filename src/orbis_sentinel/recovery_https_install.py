@@ -2080,6 +2080,10 @@ class EdgeInstall:
             if any(f'packaging/systemd/{name}' in members for name in relay_units.MAINTENANCE_UNITS):
                 package['maintenanceTemplates'] = {
                     name: signed_member(f'packaging/systemd/{name}') for name in relay_units.MAINTENANCE_UNITS}
+            from .recovery_secondary_maintenance import TEMPLATE, UNIT
+            member = f'packaging/systemd/{UNIT}'
+            if member in members:
+                package[TEMPLATE] = signed_member(member)
             def check():
                 self.verify_package()
                 pins.verify()
@@ -2794,6 +2798,7 @@ class EdgeInstall:
     def schedule_maintenance(self):
         """Enable maintenance only after the retained edge proves the published recovery owner."""
         from .recovery_tailscale_boot import RelayBoot
+        from .recovery_secondary_maintenance import schedule_owner
 
         marker_path = STATE/ATTACHMENT
         if not os.path.lexists(marker_path):
@@ -2835,9 +2840,11 @@ class EdgeInstall:
 
                 scheduler = RelayBoot(directory=UNIT_ROOT,state=STATE)
                 if selected is None:
+                    schedule_owner(package, verify)
                     scheduler.schedule_maintenance(package,verify)
                 else:
                     predecessor = self._timer_predecessor(root,pins,resources,package,public,scheduler,maintenance=True)
+                    schedule_owner(package, verify, predecessor=predecessor)
                     scheduler.schedule_maintenance(package,verify,predecessor=predecessor)
                     if route == TAILSCALE_REQUEST and public.request.get('nativeCertificate') and public.request.get('boot'):
                         predecessor = self._timer_predecessor(root,pins,resources,package,public,scheduler,maintenance=False)
@@ -2894,6 +2901,13 @@ class EdgeInstall:
             result['localHttps'] = self.renew_local()
             if result['localHttps']['phase'].startswith('https-rotation-rolled-back'):
                 return {**result,'phase':'maintenance-rolled-back'}
+        if route == LOCAL_REQUEST:
+            from .recovery_secondary_admission import STORE
+            if os.path.lexists(STORE / 'active'):
+                from .recovery_secondary_maintenance import request_maintenance
+                with self._package() as (package, verify):
+                    if request_maintenance(package, verify):
+                        result['secondaryPublic'] = 'requested'
         return result
 
     def renew_private(self):
@@ -3864,7 +3878,20 @@ class EdgeInstall:
 
 def run(action, operation, review, approval, *, verify_package):
     if action == 'adopt-runtime':
-        return EdgeInstall(verify_package).adopt_runtime()
+        from .recovery_secondary_runtime_adoption import adopt_installed_secondary_runtime
+
+        writer = EdgeInstall(verify_package)
+        result = writer.adopt_runtime()
+        if result['phase'] not in ('runtime-inactive', 'runtime-current', 'runtime-verified'):
+            return result
+        secondary = adopt_installed_secondary_runtime(writer)
+        if secondary == 'runtime-adopted':
+            return {'phase': 'runtime-verified'}
+        if secondary == 'runtime-restored':
+            return {'phase': 'runtime-rolled-back'}
+        if secondary not in (None, 'runtime-current'):
+            fail()
+        return result
     if action == 'migrate-layout':
         return EdgeInstall(verify_package).migrate_layout()
     if action == 'renew-tailscale':

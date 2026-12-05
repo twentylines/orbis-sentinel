@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import socket
 import stat
 import struct
@@ -535,32 +536,73 @@ def _hold_companion_authority(pins, raw, *, require_launcher=False):
     return authority, retained['installation']
 
 
+@contextmanager
+def _hold_started_companion(pins, installation_id):
+    saved = _read_fixed(pins, STATE.parent / PACKAGE, 0o600)
+    authority, installed = _hold_companion_authority(pins, saved)
+    binary, digest, owner = authority['arguments']
+    if owner != installation_id:
+        companion.refuse()
+    launcher = str(publication.ROOT / 'releases' / installed['version'] / 'bin/orbis-sentinel')
+    with companion.hold_approved_binary(binary, digest) as (observed, verify_binary):
+        plan = companion.plan(observed, owner, launcher=launcher)
+        ownership = companion.ownership_record(plan)
+        if (authority['planSha256'] != ownership['planSha256']
+                or _read_fixed(pins, STATE / RECEIPT, 0o600) != companion.encoded(ownership)):
+            companion.refuse()
+        intent = _read_fixed(pins, STATE.parent / INTENT, 0o600)
+        objects = _canonical(_read_fixed(pins, STATE.parent / OBJECTS, 0o600))
+        start = _canonical(_read_fixed(pins, STATE.parent / START, 0o600))
+        unit_stamp = _item(pins, UNIT_ROOT / companion.UNIT, body=plan['files'][companion.UNIT].encode('ascii'))
+        state_stamp = _item(pins, STATE)
+        if (not _stamp(state_stamp) or not _stamp(unit_stamp) or objects != {'intentSha256': companion.digest(intent),
+                'state': state_stamp, 'unit': unit_stamp}
+                or start != {'intentSha256': objects['intentSha256'], 'unit': unit_stamp}):
+            companion.refuse()
+
+        def verify():
+            verify_binary()
+            pins.verify()
+
+        verify()
+        yield authority, launcher, plan, verify
+
+
+@contextmanager
+def hold_running_companion(installation_id):
+    """Pin the exact enrolled daemon from its own retained signed installation."""
+    publication._root()
+    with (closing(publication._Pins()) as pins,
+          _hold_started_companion(pins, installation_id) as (_, _, plan, verify_plan)):
+        system = CompanionSystem()
+        state, pid = system.observe(plan)
+        if state != 'active' or not hasattr(os, 'pidfd_open'):
+            companion.refuse()
+        descriptor = os.pidfd_open(pid)
+        try:
+            poll = select.poll()
+            poll.register(descriptor, select.POLLIN)
+
+            def verify():
+                verify_plan()
+                if poll.poll(0) or system.observe(plan) != ('active', pid):
+                    companion.refuse()
+                system.prove_socket(pid, plan)
+                if poll.poll(0):
+                    companion.refuse()
+
+            verify()
+            yield pid, verify
+            verify()
+        finally:
+            os.close(descriptor)
+
+
 def resume_companion(edge, installation_id):
     """Reopen an already approved and previously started companion after boot."""
     with closing(publication._Pins()) as pins:
-        saved = _read_fixed(pins, STATE.parent / PACKAGE, 0o600)
-        authority, installed = _hold_companion_authority(pins, saved)
-        binary, digest, owner = authority['arguments']
-        if owner != installation_id:
-            companion.refuse()
-        launcher = str(publication.ROOT / 'releases' / installed['version'] / 'bin/orbis-sentinel')
-        with companion.hold_approved_binary(binary, digest) as (observed, verify_binary):
-            plan = companion.plan(observed, owner, launcher=launcher)
-            ownership = companion.ownership_record(plan)
-            if (authority['planSha256'] != ownership['planSha256']
-                    or _read_fixed(pins, STATE / RECEIPT, 0o600) != companion.encoded(ownership)):
-                companion.refuse()
-            intent = _read_fixed(pins, STATE.parent / INTENT, 0o600)
-            objects = _canonical(_read_fixed(pins, STATE.parent / OBJECTS, 0o600))
-            start = _canonical(_read_fixed(pins, STATE.parent / START, 0o600))
-            unit_stamp = _item(pins, UNIT_ROOT / companion.UNIT, body=plan['files'][companion.UNIT].encode('ascii'))
-            state_stamp = _item(pins, STATE)
-            if (not _stamp(state_stamp) or not _stamp(unit_stamp) or objects != {'intentSha256': companion.digest(intent),
-                    'state': state_stamp, 'unit': unit_stamp}
-                    or start != {'intentSha256': objects['intentSha256'], 'unit': unit_stamp}):
-                companion.refuse()
-            verify_binary()
-            pins.verify()
+        with _hold_started_companion(pins, installation_id) as (authority, launcher, _, _):
+            binary, digest, owner = authority['arguments']
         result = CompanionInstall(edge).apply(installation_id=owner, binary_path=binary, approved_sha256=digest,
                                               activate=True, launcher=launcher)
         if result['phase'] != 'companion-socket-ready' or result['planSha256'] != authority['planSha256']:

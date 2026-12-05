@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -73,13 +74,37 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
         self.write('stage.json', encoded(self.record))
         self.stage_sha = digest(encoded(self.record))
 
-    def hold(self, name=subject.NAME, *, verify_public=False):
+    def hold(self, name=subject.NAME, *, verify_public=False, selected=False):
         return subject.hold_staged_secondary_https(name, self.generation, self.stage_sha,
                                                    self.predecessor, lambda: self.current,
-                                                   verify_public=verify_public)
+                                                   verify_public=verify_public, selected=selected)
 
     def snapshot(self):
         return {str(file): (file.stat().st_ino, file.read_bytes()) for file in self.area.rglob('*') if file.is_file()}
+
+    def test_verified_selected_certificate_serves_its_final_day_then_refuses_expiry(self):
+        self.chain = retained._ssl('req', '-new', '-x509', '-key', str(self.folder/'key.pem'),
+                                   '-days', '1', '-subj', '/CN=recovery.example.ts.net',
+                                   '-addext', 'subjectAltName=DNS:recovery.example.ts.net',
+                                   '-addext', 'basicConstraints=CA:FALSE', '-addext', 'keyUsage=digitalSignature',
+                                   '-addext', 'extendedKeyUsage=serverAuth')
+        self.write('chain.pem', self.chain)
+        expiry = retained._certificate_expiry(self.chain)
+        self.facts.update(certificateSha256=retained._certificate_sha(self.chain),
+                          chainSha256=digest(self.chain), leafExpiresAtSec=expiry)
+        self.stage()
+        # OpenSSL counts whole seconds. Advance past the exact 24-hour boundary.
+        time.sleep(max(0, expiry - 86399 - time.time()))
+        with patch.object(subject, '_verify_public_chain') as trust:
+            with self.assertRaises(ValueError), self.hold(verify_public=True):
+                self.fail('A new candidate with only its final day was accepted')
+            with self.hold(verify_public=True, selected=True) as current:
+                self.assertEqual(current.leaf_expires_at_sec, expiry)
+                current.verify()
+            trust.assert_called_once()
+            with patch.object(subject.time, 'time', return_value=expiry):
+                with self.assertRaises(ValueError), self.hold(verify_public=True, selected=True):
+                    self.fail('The expired selected certificate was accepted')
 
     def prepare(self):
         provisioning = {'schema': retained.TAILSCALE_INPUT, 'origin': self.public['origin'],
@@ -145,7 +170,7 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
         node = ((111, 222, 333), frozenset({ip_address('100.64.20.1')}), 'nodekey:fixture')
         prepared = dict(operation='c' * 64, package_sha256='e' * 64, predecessor=self.predecessor,
                         provisioning=provisioning, verify_primary=lambda: self.current)
-        with (patch.object(writer.tailscale, 'request_recovery_certificate', return_value=material),
+        with (patch.object(writer.tailscale, 'request_recovery_certificate', return_value=material) as request_certificate,
               patch.object(writer.tailscale, '_observe_node', return_value=node),
               patch.object(writer.tailscale, '_policy_credential', return_value=lambda: 'fixture scoped credential'),
               patch.object(writer.tailscale, '_verify_control_node'),
@@ -258,6 +283,12 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
             with patch.object(startup, 'hold_secondary_https_activation', live_witness):
                 publish = partial(startup.publish_secondary_startup, package=package, verify_package=lambda: None,
                                   inspect_primary=lambda: self.current, policy_inputs=policy_inputs)
+                renew = partial(startup.request_secondary_public_renewal, package=package, verify_package=lambda: None,
+                                inspect_primary=lambda: self.current, policy_inputs=policy_inputs)
+                request_certificate.reset_mock()
+                with self.assertRaises(ValueError):
+                    renew()
+                request_certificate.assert_not_called()
                 with startup._held_startup_selection(), self.assertRaises(ValueError):
                     publish(resume=True)
                 self.assertFalse((store / 'active').exists())
@@ -288,6 +319,51 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
                     with (patch.object(startup, 'hold_active_transport', mismatched_approval),
                           self.assertRaises(ValueError)):
                         publish(resume=True)
+                self.assertEqual(self.snapshot(), admission_files)
+                with patch.object(retained, 'RENEWAL_WINDOW_SECONDS', 0):
+                    self.assertEqual(renew()['phase'], 'secondary-public-renewal-not-due')
+                request_certificate.assert_not_called()
+                policy.return_value = '2' * 64
+                with self.assertRaises(ValueError):
+                    renew()
+                request_certificate.assert_not_called()
+                policy.return_value = '1' * 64
+
+                operation = decode(review.review)
+                request_scope = (operation['tailscaleBinding'], operation['tailscaleProfile'])
+                expected_node = operation['remoteObservation']['nodeSha256']
+                key = (self.folder / 'key.pem').read_bytes()
+                later_chain = retained._ssl(
+                    'req', '-new', '-x509', '-key', str(self.folder / 'key.pem'), '-days', '7',
+                    '-subj', '/CN=recovery.example.ts.net', '-addext', 'subjectAltName=DNS:recovery.example.ts.net',
+                    '-addext', 'basicConstraints=critical,CA:FALSE', '-addext', 'keyUsage=digitalSignature',
+                    '-addext', 'extendedKeyUsage=serverAuth')
+                with patch.object(startup, '_verify_public_chain') as public_trust:
+                    self.assertEqual(renew()['phase'], 'secondary-public-renewal-waiting-for-provider')
+                    request_certificate.assert_called_once_with(*request_scope, expected_node_sha256=expected_node)
+                    request_certificate.return_value = key + later_chain
+                    expected = {'phase': 'secondary-public-renewal-candidate-verified',
+                                'leafExpiresAtSec': self.facts['leafExpiresAtSec'],
+                                'candidateExpiresAtSec': retained._certificate_expiry(later_chain)}
+                    self.assertEqual(renew(), expected)
+                    public_trust.assert_called_with(later_chain, 'recovery.example.ts.net')
+                    request_certificate.return_value = retained._key() + later_chain
+                    with self.assertRaises(ValueError):
+                        renew()
+                    request_certificate.return_value = key + later_chain
+                    public_trust.side_effect = ValueError('untrusted issuer')
+                    with self.assertRaises(ValueError):
+                        renew()
+                    public_trust.side_effect = None
+
+                    def replaced_policy(*_, **_options):
+                        policy.return_value = '2' * 64
+                        return key + later_chain
+
+                    request_certificate.side_effect = replaced_policy
+                    with self.assertRaises(ValueError):
+                        renew()
+                    policy.return_value = '1' * 64
                 self.assertEqual(self.snapshot(), admission_files)
             relay_plan = secondary_relay.unit_plan(package, 19443, host_scope='b' * 64)
             self.assertEqual(relay_plan['listen'], '127.0.0.1:19443')

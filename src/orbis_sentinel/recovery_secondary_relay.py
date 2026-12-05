@@ -41,11 +41,14 @@ def unit_plan(package, port, *, host_scope=None):
 
 def admit_secondary(connection, *, package, verify_package, inspect_primary, system=None):
     """Observe exact admission, provider projection and authorized socket ownership."""
+    from .recovery_secondary_policy import hold_reviewed_configuration
+
     with (PrivateDirectory(INPUTS) as directory,
           PrivateFile(directory, 'verification.json', 16384) as request,
           PrivateDirectory(tailscale.SOCKET_DIR) as daemon,
-          _held_startup_selection() as (selected, launch, review, review_bytes, verify_launch)):
-        config, _, _ = tailscale._check_configuration(request.body)
+          _held_startup_selection() as (selected, launch, review, review_bytes, verify_launch),
+          hold_reviewed_configuration(request.body, review_bytes, launch['backendPairSha256'])
+          as (config, _, _, verify_configuration)):
         expected = review['remoteObservation']
         if (config['schema'] != tailscale.GATED_SCHEMA or digest(encoded(config)) != review['policyConfigurationSha256']
                 or config['installationId'] != review['localPredecessor']['installation_id']
@@ -58,6 +61,7 @@ def admit_secondary(connection, *, package, verify_package, inspect_primary, sys
         def verify_source():
             verify_package()
             verify_launch()
+            verify_configuration()
             request.verify()
             directory.verify()
             daemon.verify()
@@ -73,7 +77,7 @@ def admit_secondary(connection, *, package, verify_package, inspect_primary, sys
         with (hold_active(observe_current) as admission,
               hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'],
                                           primary, lambda: _require_local_owner(primary, inspect_primary),
-                                          verify_public=True) as staged,
+                                          verify_public=True, selected=True) as staged,
               hold_secondary_https_process(staged, plan, selected['unitPlanSha256'],
                                            verify_source, system=system) as process):
             if staged.origin != admission.origin or staged.certificate_sha256 != launch['publicCertificateSha256']:

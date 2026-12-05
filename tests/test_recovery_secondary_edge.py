@@ -48,6 +48,7 @@ class SecondaryEdgeHttpTests(unittest.TestCase):
               patch.object(startup, 'run_startup_proof_broker', return_value=0) as broker,
               patch.object(relay, 'run_secondary_relay', return_value=0) as relay_mode,
               patch.object(installer, 'run_secondary_install', return_value=0) as install,
+              patch.object(startup, 'run_secondary_public_renewal', return_value=0) as renew,
               patch.object(provision, 'run_secondary_setup', return_value=0) as setup):
             self.assertEqual(runtime.main(['--recovery-secondary-https-edge']), 0)
             edge.assert_called_once_with()
@@ -61,6 +62,14 @@ class SecondaryEdgeHttpTests(unittest.TestCase):
             install.reset_mock()
             self.assertEqual(runtime.main(['--resume-secondary-tailscale-recovery']), 0)
             install.assert_called_once_with(resume=True)
+            self.assertEqual(runtime.main(['--request-secondary-recovery-certificate']), 0)
+            renew.assert_called_once_with()
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                runtime.main(['--request-secondary-recovery-certificate', '--disk-path', '/'])
+            renew.assert_called_once_with()
+            renew.reset_mock()
+            self.assertEqual(runtime.main(['--stage-secondary-recovery-certificate']), 0)
+            renew.assert_called_once_with(stage=True)
             self.assertEqual(runtime.main(['--prepare-secondary-tailscale-recovery']), 0)
             setup.assert_called_once_with('prepare', None, None, None)
             setup.reset_mock()

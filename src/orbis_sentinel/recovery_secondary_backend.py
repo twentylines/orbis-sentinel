@@ -12,7 +12,6 @@ from .bootstrap_source import PrivateDirectory, PrivateFile, digest, fail, hash_
 from .recovery_secondary_admission import (
     CurrentSecondaryProvision, SecondaryTransportAdmission, hold_active_transport,
 )
-from .recovery_secondary_material import pair_binding
 from .recovery_worker_provision import _subdirectory
 
 
@@ -42,9 +41,10 @@ def hold_secondary_backend(verify_current, generation):
     """Derive a matching peer from actual pinned material and a fresh Root lease.
 
     The caller supplies independent live source verification, never an admission
-    value or certificate digest to echo. Initial generations only: renewal needs
-    its own namespace/selection writer before this can follow successors.
+    value or certificate digest to echo.
     """
+    from .recovery_secondary_pair_origin import hold_selected_pair
+
     if not callable(verify_current) or not hash_value(generation):
         fail()
     observation = {'current': None, 'observe': None, 'alive': False}
@@ -69,14 +69,12 @@ def hold_secondary_backend(verify_current, generation):
             yield fresh
 
     with (hold_active_transport(held_source) as admitted,
+          hold_selected_pair(observation['current'].review, admitted.remote_pair_sha256) as (owner, verify_origin),
           PrivateDirectory(tls.SECONDARY_LISTENER_ROOT) as root, _subdirectory(root, generation) as directory,
           PrivateFile(directory, tls.MANIFEST, 16384) as manifest):
         if type(admitted) is not SecondaryTransportAdmission:
             fail()
         material = digest(manifest.body)
-        plan = tls._document(observation['current'].review)
-        owner = pair_binding(plan['operationId'], plan['packageSha256'], plan['localPredecessor'],
-                             plan['tailscaleProfile'], plan['tailscaleBinding'])
         record = tls._document(manifest.body)
         if (material != admitted.remote_pair_sha256 or record.get('binding') != owner
                 or owner['pairId'] != generation or owner['origin'] != admitted.admission.origin
@@ -100,6 +98,7 @@ def hold_secondary_backend(verify_current, generation):
                 root.verify()
                 directory.verify()
                 manifest.verify()
+                verify_origin()
                 peer.verify()
                 current = observation['observe']()
                 if (type(current) is not CurrentSecondaryProvision or current != observation['current']

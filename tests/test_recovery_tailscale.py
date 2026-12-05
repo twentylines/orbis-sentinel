@@ -400,6 +400,18 @@ class TailnetTransportTests(TestCase):
                 headers={'Sec-Tailscale': 'localapi', 'Accept': 'application/x-pem-file'},
                 limit=tailscale.MAX_CERTIFICATE_PAIR)
             self.assertEqual(observe.call_count, 2)
+            expected_node = tailscale._node_observation_sha256(binding['nodeId'], ADDRESSES, NODE_KEY)
+            request.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'identity changed before requesting'):
+                tailscale.request_recovery_certificate(binding, profile, expected_node_sha256='f' * 64)
+            with self.assertRaisesRegex(ValueError, 'approved Tailscale recovery daemon'):
+                tailscale.request_recovery_certificate(binding, profile, expected_node_sha256=expected_node,
+                                                       expected_peer_pid=identity[2] + 1)
+            request.assert_not_called()
+            self.assertEqual(tailscale.request_recovery_certificate(binding, profile,
+                                                                    expected_node_sha256=expected_node,
+                                                                    expected_peer_pid=identity[2]), key + cert)
+            request.assert_called_once()
             self.assertEqual(tailscale.split_certificate_pair(key + cert), (cert, key))
             for replacement in (cert, cert + key, key + cert + key, key * 8192):
                 with self.subTest(length=len(replacement)), self.assertRaises(ValueError):

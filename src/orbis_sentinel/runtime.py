@@ -270,6 +270,11 @@ def _run_recovery_tailscale_boot(action):
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
+    health_mode = "--run-secondary-renewal-tls-health"
+    if any(value == health_mode or value.startswith(health_mode + "=") for value in arguments):
+        from .recovery_secondary_health_entry import run
+        return run(arguments)
+
     protected = any(value == '--bootstrap' or value.startswith('--bootstrap=') for value in arguments)
 
     staged_review = any(value == '--review-staged-host-source' or value.startswith('--review-staged-host-source=')
@@ -313,6 +318,19 @@ def main(argv=None):
                         help="authorize the exact reviewed secondary recovery path")
     source.add_argument("--secondary-tailscale-recovery-status", action="store_true",
                         help="report the verified private recovery location and companion state")
+    source.add_argument("--request-secondary-recovery-certificate", action="store_true",
+                        help="request and check a later public certificate for the approved recovery node")
+    source.add_argument("--stage-secondary-recovery-certificate", action="store_true",
+                        help="stage a verified public certificate successor for separate recovery activation")
+    source.add_argument("--review-secondary-certificate-successor", nargs=2, metavar=("SLOT", "PREFLIGHT_SHA256"),
+                        help="review the exact staged certificate and its native recovery units")
+    source.add_argument("--approve-secondary-certificate-successor", nargs=3,
+                        metavar=("SLOT", "PREFLIGHT_SHA256", "REVIEW_SHA256"),
+                        help="retain approval for exactly one reviewed certificate successor")
+    source.add_argument("--promote-secondary-certificate-successor", nargs=2,
+                        metavar=("OPERATION", "REVIEW_SHA256"),
+                        help="apply or resume the exact approved second recovery certificate")
+    source.add_argument("--maintain-secondary-recovery-certificate", action="store_true", help=argparse.SUPPRESS)
     source.add_argument("--prepare-dedicated-tailscale-companion", action="store_true",
                         help="start the separate recovery node with its approved vendor executable")
     source.add_argument("--run-dedicated-tailscale-companion", action="store_true", help=argparse.SUPPRESS)
@@ -520,12 +538,33 @@ def main(argv=None):
         from .recovery_secondary_startup import run_startup_proof_broker
         return run_startup_proof_broker()
     if (args.activate_secondary_tailscale_recovery or args.resume_secondary_tailscale_recovery
-            or args.secondary_tailscale_recovery_status):
+            or args.secondary_tailscale_recovery_status or args.request_secondary_recovery_certificate
+            or args.stage_secondary_recovery_certificate or args.review_secondary_certificate_successor
+            or args.approve_secondary_certificate_successor or args.promote_secondary_certificate_successor
+            or args.maintain_secondary_recovery_certificate):
         if any(value is not None for value in (*unrelated, *worker_inputs, *listener_inputs, *listener_origin, *https_inputs)):
             parser.error('Activation uses the exact approved secondary recovery setup.')
         if args.secondary_tailscale_recovery_status:
             from .recovery_secondary_status import run_secondary_status
             return run_secondary_status()
+        if args.request_secondary_recovery_certificate:
+            from .recovery_secondary_startup import run_secondary_public_renewal
+            return run_secondary_public_renewal()
+        if args.stage_secondary_recovery_certificate:
+            from .recovery_secondary_startup import run_secondary_public_renewal
+            return run_secondary_public_renewal(stage=True)
+        successor = args.review_secondary_certificate_successor or args.approve_secondary_certificate_successor
+        if successor is not None:
+            from .recovery_secondary_successor import run_successor
+            return run_successor(*successor)
+        if args.promote_secondary_certificate_successor is not None:
+            from .recovery_secondary_maintenance import run_promotion
+            with _recovery_writer_descriptors():
+                return run_promotion(*args.promote_secondary_certificate_successor)
+        if args.maintain_secondary_recovery_certificate:
+            from .recovery_secondary_maintenance import run_maintenance
+            with _recovery_writer_descriptors():
+                return run_maintenance()
         from .recovery_secondary_install import run_secondary_install
         if args.resume_secondary_tailscale_recovery:
             return run_secondary_install(resume=True)

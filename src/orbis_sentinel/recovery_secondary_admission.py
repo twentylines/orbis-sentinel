@@ -12,7 +12,6 @@ from .recovery_backend_tls import _make_role_root
 from .recovery_https_edge import TAILSCALE_INGRESS, loopback_ingress
 from .recovery_https_install import STATE, _exact_component, _prior_link, _select
 from .recovery_listener_install import _canonical
-from .recovery_secondary_material import pair_binding
 from .recovery_secondary_review import REVIEW, require_backend_binding
 from .recovery_sessions import SecondaryRecoveryAdmission
 from .recovery_worker_provision import _subdirectory
@@ -423,12 +422,17 @@ def _hold_selected():
             check_custody()
 
 
-def active_pair_generation():
+def active_pair_selection():
     """Read the approved selection for reconciliation without opening admission."""
-    with _hold_selected() as (_, review, _):
-        plan = _canonical(review)
-        return pair_binding(plan['operationId'], plan['packageSha256'], plan['localPredecessor'],
-                            plan['tailscaleProfile'], plan['tailscaleBinding'])['pairId']
+    from .recovery_secondary_pair_origin import hold_selected_pair
+
+    with (_hold_selected() as (transport, review, _),
+          hold_selected_pair(review, transport.remote_pair_sha256) as (owner, _)):
+        return owner['pairId'], transport.admission.receipt_sha256
+
+
+def active_pair_generation():
+    return active_pair_selection()[0]
 
 
 @contextmanager

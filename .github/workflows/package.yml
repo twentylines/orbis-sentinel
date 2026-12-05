@@ -189,7 +189,7 @@ jobs:
           mkdir -m 700 sentinel-native-tmp sentinel-native-cache
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "sentinel-package-$GITHUB_SHA" --dir "$GITHUB_WORKSPACE/sentinel-native-input"
-      - name: Qualify real installed systemd activation and rollback
+      - name: Qualify installed systemd activation, rollback and renewal health
         env:
           RELEASE_VERSION: ${{ needs.package.outputs.version }}
           RELEASE_SHA256: ${{ needs.package.outputs.sha256 }}
@@ -200,4 +200,4 @@ jobs:
             --source "$GITHUB_WORKSPACE" --work "$GITHUB_WORKSPACE/sentinel-native-work" \
             --artifact "$GITHUB_WORKSPACE/sentinel-native-input/$RELEASE_FILENAME" \
             --bundle "$GITHUB_WORKSPACE/sentinel-native-input/$RELEASE_FILENAME.sigstore.json" \
-            --sha256 "$RELEASE_SHA256" --version "$RELEASE_VERSION" --source-commit "$GITHUB_SHA"
+            --sha256 "$RELEASE_SHA256" --version "$RELEASE_VERSION" --source-commit "$GITHUB_SHA" --native-renewal

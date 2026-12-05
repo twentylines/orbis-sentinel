@@ -183,6 +183,44 @@ class StageTests(unittest.TestCase):
         installed = Path(self.prepare()['directory'])
         self.assertTrue(all((installed / name).is_file() for name in needed))
 
+    def test_optional_secondary_health_requires_the_command_and_complete_payload(self):
+        release = fixtures.release
+        runtime = 'src/orbis_sentinel/runtime.py'
+        broker = 'src/orbis_sentinel/recovery_secondary_pre_cas_broker.py'
+        needed = (release.RECOVERY_SECONDARY_MEMBERS | release.RECOVERY_TAILSCALE_MEMBERS
+                  | release.RECOVERY_BACKEND_MEMBERS | release.RECOVERY_SECONDARY_HEALTH_MEMBERS)
+        current = ''.join(f'OPTION = {command!r}\n' for command in sorted(release.RECOVERY_SECONDARY_COMMANDS))
+        for name in needed:
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(current if name == runtime else '# fixture member\n')
+        with self.assertRaisesRegex(ValueError, 'secondary certificate health contract'):
+            release.build_release(self.source, self.root / 'missing-health-command')
+        (self.source / runtime).write_text(current + f'OPTION = {release.RECOVERY_SECONDARY_HEALTH_COMMAND!r}\n')
+        (self.source / broker).unlink()
+        with self.assertRaisesRegex(ValueError, 'secondary certificate health contract'):
+            release.build_release(self.source, self.root / 'missing-phase-broker')
+        (self.source / broker).write_text('# fixture member\n')
+        self.package = release.build_release(self.source, self.root / 'complete-health')
+        self.artifact = Path(self.package['artifact'])
+
+        def omit_broker(entries):
+            for member, data in entries:
+                if member.name == broker:
+                    continue
+                if member.name == 'release.json':
+                    manifest = json.loads(data)
+                    del manifest['files'][broker]
+                    data = json.dumps(manifest).encode()
+                yield member, data
+
+        artifact, checksum = self.changed_archive(omit_broker)
+        with self.assertRaisesRegex(ValueError, 'secondary certificate health contract'):
+            self.prepare(artifact, checksum)
+        self.assertEqual(list(self.releases.iterdir()), [])
+        installed = Path(self.prepare()['directory'])
+        self.assertTrue(all((installed / name).is_file() for name in needed))
+
     def test_rejects_archive_source_symlink(self):
         linked = self.root / "linked.tar.gz"
         linked.symlink_to(self.artifact)

@@ -66,6 +66,21 @@ RECOVERY_SECONDARY_MEMBERS = {
     "src/orbis_sentinel/recovery_tailscale_companion_install.py", "src/orbis_sentinel/recovery_tailscale_companion_login.py",
     "web/recovery.html", "web/recovery.js", "web/recovery.css",
 }
+RECOVERY_SECONDARY_HEALTH_COMMAND = "--run-secondary-renewal-tls-health"
+RECOVERY_SECONDARY_PROMOTION_COMMAND = "--promote-secondary-certificate-successor"
+RECOVERY_SECONDARY_PROMOTION_MEMBER = "src/orbis_sentinel/recovery_secondary_maintenance.py"
+RECOVERY_SECONDARY_MAINTENANCE_COMMAND = "--maintain-secondary-recovery-certificate"
+RECOVERY_SECONDARY_MAINTENANCE_MEMBER = "packaging/systemd/orbis-sentinel-secondary-certificate-maintenance.service"
+RECOVERY_SECONDARY_HEALTH_WORKER = {
+    f"src/orbis_sentinel/recovery_secondary_{name}.py"
+    for name in ("health_channel", "health_entry", "health_native", "health_owner", "health_units",
+                 "pre_cas_broker", "tls_health")
+}
+RECOVERY_SECONDARY_HEALTH_MEMBERS = RECOVERY_SECONDARY_HEALTH_WORKER | {
+    f"src/orbis_sentinel/recovery_secondary_{name}.py"
+    for name in ("renewal", "promotion", "successor", "pair_origin", "native_actuator",
+                 "runtime_adoption")
+}
 RECOVERY_RENEWAL_MEMBERS = {
     "packaging/systemd/orbis-sentinel-recovery-renewal.service",
     "packaging/systemd/orbis-sentinel-recovery-renewal.timer",
@@ -256,8 +271,9 @@ MAX_RUNTIME_BYTES = 256 * 1024
 def _runtime_commands(data):
     if len(data) > MAX_RUNTIME_BYTES:
         raise StageError("Runtime declaration exceeds its size bound")
-    known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND}
-             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS | RECOVERY_SECONDARY_COMMANDS)
+    known = (RECOVERY_HTTPS_COMMANDS | {RECOVERY_BACKEND_COMMAND, RECOVERY_RENEWAL_COMMAND, RECOVERY_SECONDARY_HEALTH_COMMAND}
+             | RECOVERY_TAILSCALE_COMMANDS | RECOVERY_MAINTENANCE_COMMANDS | RECOVERY_SECONDARY_COMMANDS
+             | {RECOVERY_SECONDARY_PROMOTION_COMMAND, RECOVERY_SECONDARY_MAINTENANCE_COMMAND})
     return frozenset(node.value for node in ast.walk(ast.parse(data))
                      if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in known)
 
@@ -358,6 +374,19 @@ def _manifest(files, value, initializer, version, *, runtime_https=False):
         if (not RECOVERY_SECONDARY_COMMANDS <= commands or not (
                 RECOVERY_SECONDARY_MEMBERS | edge | RECOVERY_BACKEND_MEMBERS | RECOVERY_TAILSCALE_MEMBERS) <= declared.keys()):
             raise StageError("Release has an incomplete secondary recovery contract")
+    if ((RECOVERY_SECONDARY_HEALTH_COMMAND in commands or RECOVERY_SECONDARY_HEALTH_WORKER & declared.keys())
+            and (RECOVERY_SECONDARY_HEALTH_COMMAND not in commands
+                 or not (RECOVERY_SECONDARY_HEALTH_MEMBERS | RECOVERY_SECONDARY_MEMBERS | edge
+                         | RECOVERY_BACKEND_MEMBERS | RECOVERY_TAILSCALE_MEMBERS) <= declared.keys())):
+        raise StageError("Release has an incomplete secondary certificate health contract")
+    if (RECOVERY_SECONDARY_PROMOTION_COMMAND in commands or RECOVERY_SECONDARY_PROMOTION_MEMBER in declared) and (
+            RECOVERY_SECONDARY_PROMOTION_COMMAND not in commands or RECOVERY_SECONDARY_HEALTH_COMMAND not in commands
+            or RECOVERY_SECONDARY_PROMOTION_MEMBER not in declared):
+        raise StageError("Release has an incomplete secondary certificate promotion contract")
+    if (RECOVERY_SECONDARY_MAINTENANCE_COMMAND in commands or RECOVERY_SECONDARY_MAINTENANCE_MEMBER in declared) and (
+            RECOVERY_SECONDARY_MAINTENANCE_COMMAND not in commands or RECOVERY_SECONDARY_PROMOTION_COMMAND not in commands
+            or RECOVERY_SECONDARY_MAINTENANCE_MEMBER not in declared):
+        raise StageError("Release has an incomplete secondary certificate maintenance contract")
     if ((RECOVERY_RENEWAL_COMMAND in commands or RECOVERY_RENEWAL_MEMBERS.intersection(declared))
             and not (edge | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_RENEWAL_MEMBERS).issubset(declared)):
         raise StageError("Release has an incomplete Tailscale recovery renewal contract")

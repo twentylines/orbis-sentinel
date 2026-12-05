@@ -371,7 +371,11 @@ def split_certificate_pair(body):
     return marker + certificates, key
 
 
-def request_recovery_certificate(binding, profile):
+def _node_observation_sha256(node_id, addresses, key):
+    return digest(encoded({'nodeId': node_id, 'addresses': sorted(map(str, addresses)), 'key': key}))
+
+
+def request_recovery_certificate(binding, profile, *, expected_node_sha256=None, expected_peer_pid=None):
     """Obtain the one exact MagicDNS certificate from the reviewed recovery daemon."""
     validate_transport_binding(binding, profile)
     origin = urlsplit(profile['origin'])
@@ -379,12 +383,18 @@ def request_recovery_certificate(binding, profile):
     try:
         with PrivateDirectory(SOCKET_DIR) as daemon:
             before = _observe_node(daemon, config, origin.hostname, origin.port)
+            peer, addresses, key = before
+            if expected_peer_pid is not None and peer[2] != expected_peer_pid:
+                _refuse('The certificate request did not reach the approved Tailscale recovery daemon.')
+            if (expected_node_sha256 is not None
+                    and _node_observation_sha256(config['nodeId'], addresses, key) != expected_node_sha256):
+                _refuse('The approved Tailscale recovery node identity changed before requesting a certificate.')
             connection = _LocalConnection(daemon, timeout=CERTIFICATE_TIMEOUT)
             route = '/localapi/v0/cert/' + quote(origin.hostname, safe='') + '?type=pair&min_validity=168h'
             body, _ = _request(connection, 'GET', route,
                                headers={'Sec-Tailscale': 'localapi', 'Accept': 'application/x-pem-file'},
                                limit=MAX_CERTIFICATE_PAIR)
-            if connection.identity != before[0] or _observe_node(daemon, config, origin.hostname, origin.port) != before:
+            if connection.identity != peer or _observe_node(daemon, config, origin.hostname, origin.port) != before:
                 _refuse('The dedicated Tailscale recovery daemon changed during certificate issuance.')
             daemon.verify()
             split_certificate_pair(body)

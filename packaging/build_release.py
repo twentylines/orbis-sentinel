@@ -67,6 +67,21 @@ RECOVERY_SECONDARY_MEMBERS = {
     "src/orbis_sentinel/recovery_tailscale_companion_install.py", "src/orbis_sentinel/recovery_tailscale_companion_login.py",
     "web/recovery.html", "web/recovery.js", "web/recovery.css",
 }
+RECOVERY_SECONDARY_HEALTH_COMMAND = "--run-secondary-renewal-tls-health"
+RECOVERY_SECONDARY_PROMOTION_COMMAND = "--promote-secondary-certificate-successor"
+RECOVERY_SECONDARY_PROMOTION_MEMBER = "src/orbis_sentinel/recovery_secondary_maintenance.py"
+RECOVERY_SECONDARY_MAINTENANCE_COMMAND = "--maintain-secondary-recovery-certificate"
+RECOVERY_SECONDARY_MAINTENANCE_MEMBER = "packaging/systemd/orbis-sentinel-secondary-certificate-maintenance.service"
+RECOVERY_SECONDARY_HEALTH_WORKER = {
+    f"src/orbis_sentinel/recovery_secondary_{name}.py"
+    for name in ("health_channel", "health_entry", "health_native", "health_owner", "health_units",
+                 "pre_cas_broker", "tls_health")
+}
+RECOVERY_SECONDARY_HEALTH_MEMBERS = RECOVERY_SECONDARY_HEALTH_WORKER | {
+    f"src/orbis_sentinel/recovery_secondary_{name}.py"
+    for name in ("renewal", "promotion", "successor", "pair_origin", "native_actuator",
+                 "runtime_adoption")
+}
 RECOVERY_RENEWAL_MEMBERS = {
     "packaging/systemd/orbis-sentinel-recovery-renewal.service",
     "packaging/systemd/orbis-sentinel-recovery-renewal.timer",
@@ -142,6 +157,8 @@ def release_files(source: Path) -> list[Path]:
     if (any(name.startswith("src/orbis_sentinel/recovery_secondary_") for name in members)
             and not (RECOVERY_SECONDARY_MEMBERS | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_BACKEND_MEMBERS) <= members):
         raise ValueError("Release has an incomplete secondary recovery contract")
+    if RECOVERY_SECONDARY_HEALTH_WORKER & members and not RECOVERY_SECONDARY_HEALTH_MEMBERS <= members:
+        raise ValueError("Release has an incomplete secondary certificate health contract")
     if (RECOVERY_RENEWAL_MEMBERS.intersection(members)
             and not (RECOVERY_RENEWAL_MEMBERS | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_HTTPS_MEMBERS).issubset(members)):
         raise ValueError("Release has an incomplete Tailscale recovery renewal contract")
@@ -206,6 +223,24 @@ def build_release(source: Path, output: Path) -> dict[str, object]:
                     if (secondary != RECOVERY_SECONDARY_COMMANDS or any(source / name not in paths for name in
                             RECOVERY_SECONDARY_MEMBERS | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_BACKEND_MEMBERS)):
                         raise ValueError("Release runtime requires the complete secondary recovery contract")
+                health_command = any(isinstance(node, ast.Constant) and node.value == RECOVERY_SECONDARY_HEALTH_COMMAND
+                                     for node in ast.walk(tree))
+                health_worker = any(source / name in paths for name in RECOVERY_SECONDARY_HEALTH_WORKER)
+                if ((health_command or health_worker) and
+                        (not health_command or any(source / name not in paths for name in
+                                                   RECOVERY_SECONDARY_HEALTH_MEMBERS | RECOVERY_SECONDARY_MEMBERS
+                                                   | RECOVERY_TAILSCALE_MEMBERS | RECOVERY_BACKEND_MEMBERS))):
+                    raise ValueError("Release runtime requires the complete secondary certificate health contract")
+                promotion = any(isinstance(node, ast.Constant) and node.value == RECOVERY_SECONDARY_PROMOTION_COMMAND
+                                for node in ast.walk(tree))
+                if (promotion or source / RECOVERY_SECONDARY_PROMOTION_MEMBER in paths) and (
+                        not promotion or not health_command or source / RECOVERY_SECONDARY_PROMOTION_MEMBER not in paths):
+                    raise ValueError("Release runtime requires the complete secondary certificate promotion contract")
+                maintenance = any(isinstance(node, ast.Constant) and node.value == RECOVERY_SECONDARY_MAINTENANCE_COMMAND
+                                  for node in ast.walk(tree))
+                if (maintenance or source / RECOVERY_SECONDARY_MAINTENANCE_MEMBER in paths) and (
+                        not maintenance or not promotion or source / RECOVERY_SECONDARY_MAINTENANCE_MEMBER not in paths):
+                    raise ValueError("Release runtime requires the complete secondary certificate maintenance contract")
                 if advertises_recovery_https(tree) and any(source/name not in paths for name in RECOVERY_HTTPS_MEMBERS):
                     raise ValueError("Release runtime requires the recovery HTTPS contract")
                 if (any(isinstance(node,ast.Constant) and node.value == RECOVERY_BACKEND_COMMAND for node in ast.walk(tree))

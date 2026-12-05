@@ -208,15 +208,16 @@ class SecondaryBackendTests(unittest.TestCase):
             self.prepare(expected_sha256='e' * 64)
         self.assertEqual(self.snapshots(), before)
 
-    def test_live_backend_preserves_local_session_when_secondary_authority_is_lost(self):
-        real_socket, real_popen = socket.socket, subprocess.Popen
+    def prepare_live_backend(self):
+        real_socket, real_socketpair, real_popen = socket.socket, socket.socketpair, subprocess.Popen
         paired = session_fixtures.SecondaryRecoverySessionsTests(
             'test_default_off_keeps_primary_passkey_password_and_existing_publication')
         paired.setUp()
         self.addCleanup(paired.doCleanups)
         # Publication has finished with the fixture's no-runtime-I/O guards.
         # The listener stage uses real local sockets and OpenSSL.
-        for change in (patch.object(socket, 'socket', real_socket), patch.object(subprocess, 'Popen', real_popen)):
+        for change in (patch.object(socket, 'socket', real_socket), patch.object(socket, 'socketpair', real_socketpair),
+                       patch.object(subprocess, 'Popen', real_popen)):
             change.start()
             self.addCleanup(change.stop)
         setup = paired.publication.binding
@@ -237,6 +238,10 @@ class SecondaryBackendTests(unittest.TestCase):
         self.publish_review()
         paired.store.close()
         paired.store = paired.open(lambda: admission.hold_active(self.lease.verifier))
+        return paired, setup
+
+    def test_live_backend_preserves_local_session_when_secondary_authority_is_lost(self):
+        paired, setup = self.prepare_live_backend()
         local = paired.login()
         self.assertEqual(admission.active_pair_generation(), self.pair.pair_id)
         verification = threading.BoundedSemaphore(1)
