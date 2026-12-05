@@ -21,6 +21,8 @@ class Manager:
         self.loaded = set()
         self.running = set()
         self.fail_start = None
+        self.health_failure = None
+        self.fail_health_at_stop = None
 
     def locate_units(self, plan, *, unit_root):
         for name in plan['units']:
@@ -32,8 +34,13 @@ class Manager:
         if name not in self.loaded:
             return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'FragmentPath': '', 'DropInPaths': ''}
         running = name in self.running
-        return {**self.profile['expected'][name], 'ActiveState': 'active' if running else 'inactive',
-                'SubState': 'running' if running else 'dead', 'Result': 'success'}
+        state = {**self.profile['expected'][name], 'ActiveState': 'active' if running else 'inactive',
+                 'SubState': 'running' if running else 'dead', 'Result': 'success'}
+        if name == units.HEALTH_SERVICE and self.health_failure is not None:
+            state.update({'ActiveState': 'failed', 'SubState': 'failed', 'Result': 'exit-code',
+                          'MainPID': '0', 'ControlPID': '0', 'ControlGroup': '', 'Job': '',
+                          'KillMode': 'control-group', **self.health_failure})
+        return state
 
     def show(self, name, fields):
         state = self.state(name)
@@ -52,6 +59,12 @@ class Manager:
     def stop(self, name):
         self.events.append(('stop', name))
         self.running.remove(name)
+        if name == units.HEALTH_SERVICE:
+            self.health_failure = self.fail_health_at_stop
+
+    def reset_failed_health_service(self):
+        self.events.append(('reset-failed', units.HEALTH_SERVICE))
+        self.health_failure = None
 
 
 class HealthNativeTests(unittest.TestCase):
@@ -113,6 +126,29 @@ class HealthNativeTests(unittest.TestCase):
                 raise earlier
         self.assertIs(error.exception.__cause__, earlier)
         self.assertIn(units.SOCKET, str(error.exception))
+        self.assertEqual({path.name for path in self.directory.iterdir()}, {units.HEALTH_SERVICE, units.SOCKET})
+
+    def test_stopped_failed_worker_clears_only_owned_unit_and_preserves_original_error(self):
+        self.manager.fail_health_at_stop = {}
+        earlier = RuntimeError('first exchange refusal')
+        with self.assertRaises(RuntimeError) as refused, self.hold():
+            raise earlier
+        self.assertIs(refused.exception, earlier)
+        self.assert_clean()
+        self.assertEqual(self.manager.events[-4:], [('stop', units.SOCKET), ('stop', units.HEALTH_SERVICE),
+                                                    ('reset-failed', units.HEALTH_SERVICE), ('reload',)])
+
+    def test_no_exchange_exception_still_refuses_a_failed_worker_after_cleanup(self):
+        self.manager.fail_health_at_stop = {}
+        with self.assertRaisesRegex(ValueError, 'failed before cleanup'), self.hold():
+            pass
+        self.assert_clean()
+
+    def test_stopped_failed_worker_with_live_control_group_is_not_reset(self):
+        self.manager.fail_health_at_stop = {'ControlGroup': '/system.slice/' + units.HEALTH_SERVICE}
+        with self.assertRaisesRegex(ValueError, 'failed/failed/exit-code'), self.hold():
+            pass
+        self.assertFalse(any(action == 'reset-failed' for action, *_ in self.manager.events))
         self.assertEqual({path.name for path in self.directory.iterdir()}, {units.HEALTH_SERVICE, units.SOCKET})
 
     def test_unavailable_diagnostic_state_does_not_block_owned_cleanup(self):

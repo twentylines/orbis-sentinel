@@ -18,6 +18,10 @@ class HealthSystem(SecondaryNativeSystem):
     def show(name, fields):
         return retained.EdgeSystem._show(name, fields)
 
+    @staticmethod
+    def reset_failed_health_service():
+        retained._command(retained.SYSTEMCTL, 'reset-failed', units.HEALTH_SERVICE)
+
 
 def _state_description(system, name, active):
     try:
@@ -114,6 +118,7 @@ def _manage_health_units(package, review, review_sha256, verify_package, verify_
             raise
         finally:
             pins.verify()
+            worker_failed = False
             if owned:
                 paths = {name: _owned_path(parent, name, *claim, foreign_ok=not manager_seen)
                          for name, claim in owned.items()}
@@ -130,6 +135,19 @@ def _manage_health_units(package, review, review_sha256, verify_package, verify_
                             fail()
                         system.stop(name)
                         stopped = system.state(name)
+                        if name == units.HEALTH_SERVICE and stopped['ActiveState'] == 'failed':
+                            failed_idle = {
+                                'LoadState': 'loaded', 'ActiveState': 'failed', 'SubState': 'failed',
+                                'FragmentPath': str(names[name]), 'DropInPaths': '', 'NeedDaemonReload': 'no',
+                                'MainPID': '0', 'ControlPID': '0', 'ControlGroup': '', 'Job': '',
+                                'KillMode': 'control-group',
+                            }
+                            if (system.show(name, tuple(failed_idle)) == failed_idle
+                                    and _owned_path(parent, name, *owned[name]) == name):
+                                # systemd keeps the failed result after a successful stop.
+                                system.reset_failed_health_service()
+                                stopped = system.state(name)
+                                worker_failed = True
                         if stopped['ActiveState'] != 'inactive':
                             final = _state_description(system, name, stopped['ActiveState'])
                             message = (f'Transient health unit {name} did not stop '
@@ -149,6 +167,8 @@ def _manage_health_units(package, review, review_sha256, verify_package, verify_
                         if (current['ActiveState'] != 'inactive' or current['LoadState'] != 'not-found'
                                 or current['FragmentPath'] or current['DropInPaths']):
                             fail()
+            if worker_failed and exchange_error is None:
+                raise ValueError('The transient TLS health service failed before cleanup.')
 
 
 @contextmanager

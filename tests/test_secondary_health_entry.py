@@ -1,9 +1,10 @@
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+import errno
 from io import StringIO
 import stat
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import ANY, Mock, mock_open, patch
 
 from orbis_sentinel import recovery_secondary_health_entry as entry, runtime
 
@@ -29,7 +30,17 @@ class HealthEntryTests(unittest.TestCase):
         with (patch.object(entry, '_activation_environment', return_value=DYNAMIC_ID),
               patch.object(entry, '_run') as operation):
             self.assertEqual(runtime.main([entry.MODE, STAGE, str(ROOT)]), 0)
-            operation.assert_called_once_with(STAGE, ROOT, DYNAMIC_ID)
+            operation.assert_called_once_with(STAGE, ROOT, DYNAMIC_ID, ANY)
+
+    def test_worker_diagnostic_contains_only_fixed_stage_and_errno(self):
+        def activate(mark):
+            mark('activation-environment')
+            raise OSError(errno.EACCES, 'private-value')
+
+        with (patch.object(entry, '_activation_environment', side_effect=activate),
+              redirect_stderr(StringIO()) as output):
+            self.assertEqual(entry.run([entry.MODE, STAGE, str(ROOT)]), 1)
+        self.assertEqual(output.getvalue(), 'Native health worker refused at activation-environment (EACCES).\n')
 
     def test_labeled_requests_with_extra_options_do_not_reach_ordinary_parser(self):
         attempts = ([entry.MODE + '=' + STAGE, str(ROOT)], [entry.MODE, STAGE, str(ROOT), '--systemd-socket'],
@@ -80,6 +91,7 @@ class HealthEntryTests(unittest.TestCase):
             for change in ({'LISTEN_PID': '50'}, {'LISTEN_FDS': '2'}, {'LISTEN_FDNAMES': 'recovery-https'},
                            {'CREDENTIALS_DIRECTORY': '/run/credentials/regular.service'},
                            {'ORBIS_BACKEND_TOKEN': 'filtered'}, {'SYSTEMD_EXEC_PID': '50'},
+                           {'MEMORY_PRESSURE_WATCH': 'filtered', 'MEMORY_PRESSURE_WRITE': 'filtered'},
                            {'INVOCATION_ID': 'not-systemd'}):
                 with self.subTest(key=tuple(change)), self.assertRaisesRegex(ValueError, ERROR):
                     fake_os.environ = base | change

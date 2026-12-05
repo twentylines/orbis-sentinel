@@ -1,5 +1,6 @@
 """Linux-only entry for the separately authenticated TLS health invocation."""
 from contextlib import ExitStack, contextmanager
+import errno
 import os
 import re
 import socket
@@ -55,7 +56,7 @@ def _process_status(body, uid, gid):
         fail()
 
 
-def _activation_environment():
+def _activation_environment(mark=lambda _: None):
     uid, gid = os.geteuid(), os.getegid()
     launcher = sys.argv[0]
     if (sys.platform != 'linux' or os.getppid() != 1 or uid <= 0 or gid <= 0
@@ -63,6 +64,7 @@ def _activation_environment():
             or len(launcher) > 256 or not LAUNCHER.fullmatch(launcher)
             or os.path.realpath(launcher) != launcher):
         fail()
+    mark('activation-environment')
     expected = {
         'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1', 'LISTEN_FDNAMES': DESCRIPTOR,
         'CREDENTIALS_DIRECTORY': CREDENTIALS,
@@ -72,6 +74,7 @@ def _activation_environment():
             or not re.fullmatch(r'[0-9a-f]{32}', os.environ.get('INVOCATION_ID', ''))
             or os.environ.get('SYSTEMD_EXEC_PID', pid) != pid):
         fail()
+    mark('process-restrictions')
     with open('/proc/self/status', 'rb') as stream:
         _process_status(stream.read(65537), uid, gid)
     for name in _ACTIVATION:
@@ -174,15 +177,19 @@ def _record_credentials(descriptor):
     return identity, mount_id(descriptor)
 
 
-def _run(stage, root_pid, gid):
+def _run(stage, root_pid, gid, mark=lambda _: None):
     with ExitStack() as held:
+        mark('inherited-listener')
         listener = held.enter_context(socket.socket(fileno=3))
         os.set_inheritable(listener.fileno(), False)
         listen_id = _record_listener(listener)
+        mark('credential-mount')
         credentials = os.open(CREDENTIALS, _DIR_OPEN)
         held.callback(os.close, credentials)
         credential_id = _record_credentials(credentials)
+        mark('authority-mount')
         directory = held.enter_context(_authority_directory())
+        mark('authority-identity')
         endpoint_id = _endpoint(directory, gid)
         peers = []
 
@@ -193,12 +200,14 @@ def _run(stage, root_pid, gid):
                     and _record_credentials(credentials) == credential_id)
 
         def connect():
+            mark('authority-connect')
             if peers or verify_endpoint() is not True:
                 fail()
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
             try:
                 connection.settimeout(2)
                 connection.connect(AUTHORITY_SOCKET)
+                mark('root-peer')
                 if _peer(connection) != (root_pid, 0, 0):
                     fail()
                 peers.append(held.enter_context(_hold_peer(connection, root_pid)))
@@ -207,6 +216,7 @@ def _run(stage, root_pid, gid):
             except BaseException:
                 connection.close()
                 raise
+            mark('health-exchange')
             return connection
 
         channel.run_pre_cas_probe(listener, credentials, connect, root_pid, stage, verify_endpoint)
@@ -214,6 +224,12 @@ def _run(stage, root_pid, gid):
 
 def run(arguments):
     """Return a bounded status and never print argument or environment data."""
+    phase = None
+
+    def mark(value):
+        nonlocal phase
+        phase = value
+
     try:
         if (len(arguments) != 3 or arguments[0] != MODE or not hash_value(arguments[1])
                 or type(arguments[2]) is not str or not re.fullmatch(r'[1-9][0-9]{0,9}', arguments[2])):
@@ -221,7 +237,15 @@ def run(arguments):
         root_pid = int(arguments[2])
         if not 1 < root_pid < 2**31 or root_pid == os.getpid():
             fail()
-        _run(arguments[1], root_pid, _activation_environment())
+        mark('launcher')
+        _run(arguments[1], root_pid, _activation_environment(mark), mark)
         return 0
-    except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError) as error:
+        if phase is not None:
+            code = errno.errorcode.get(error.errno) if isinstance(error, OSError) else None
+            suffix = f' ({code})' if code is not None else ''
+            try:
+                print(f'Native health worker refused at {phase}{suffix}.', file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
         return 1

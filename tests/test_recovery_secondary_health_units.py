@@ -48,6 +48,7 @@ class HealthUnitTests(unittest.TestCase):
         self.assertEqual(service['Service']['SocketBindDeny'], ['any'])
         self.assertEqual(service['Service']['CapabilityBoundingSet'], [''])
         self.assertEqual(service['Service']['SystemCallFilter'], ['@system-service'])
+        self.assertEqual(service['Service']['UnsetEnvironment'], ['MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE'])
         self.assertEqual(service['Service']['Restart'], ['no'])
         self.assertEqual(service['Service']['BindReadOnlyPaths'], [units.CREDENTIALS + ' ' + units.AUTHORITY_DIRECTORY])
         contents = service['Service']['LoadCredential']

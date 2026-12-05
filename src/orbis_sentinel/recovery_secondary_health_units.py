@@ -62,6 +62,7 @@ def plan(package, review, expected_review_sha256, root_pid):
     }, (f'LoadCredential=secondary-edge-chain:{material}/chain.pem',
         f'LoadCredential=secondary-edge-key:{material}/key.pem'))
     service += ('SystemCallFilter=@system-service\n'
+                'UnsetEnvironment=MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE\n'
                 'TemporaryFileSystem=/run:ro /var:ro\n'
                 f'BindReadOnlyPaths={CREDENTIALS} {AUTHORITY_DIRECTORY}\n')
     address = f'{TAILSCALE_BIND}:{port}'

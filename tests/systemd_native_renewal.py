@@ -233,6 +233,17 @@ def verify_native_health_release(base, directory, record, systemd, activation):
                                 report = {'readable': False}
                             print(json.dumps({'case': stage, 'workerExit': report}, sort_keys=True),
                                   file=sys.stderr, flush=True)
+                            try:
+                                messages = subprocess.run(
+                                    ['/usr/bin/journalctl', '--unit', units.HEALTH_SERVICE, '--no-pager',
+                                     '--output=cat', '--lines=16'], capture_output=True, text=True,
+                                    errors='replace', timeout=3, check=False)
+                                for line in messages.stdout.splitlines():
+                                    if re.fullmatch(r'Native health worker refused at [a-z-]{1,32}'
+                                                    r'(?: \([A-Z0-9_]{1,32}\))?\.', line):
+                                        print(line, file=sys.stderr, flush=True)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
                             raise
 
                 with (patch.object(native, '_manage_health_units', trace_exchange),
