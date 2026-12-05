@@ -11,7 +11,7 @@ from . import recovery_tailscale_companion_plan as companion
 from .bootstrap_source import PrivateDirectory, PrivateFile, encoded, fail, hash_value
 from .recovery_https_install import TAILSCALE_INPUT, _canonical, _exact_component
 from .recovery_secondary_relay import INPUTS
-from .recovery_tailscale_companion_install import CompanionSystem, RECEIPT, STATE
+from .recovery_tailscale_companion_install import CompanionSystem, PACKAGE, RECEIPT, STATE, _hold_companion_authority, _read_fixed
 
 
 LOGIN_URL = re.compile(r'https://login\.tailscale\.com/a/[A-Za-z0-9_-]{1,128}')
@@ -172,9 +172,17 @@ def run_companion_sign_in(binary_path, vendor_sha256, installation_id, client_sh
           PrivateDirectory(tailscale.SOCKET_DIR) as daemon):
         publisher._activation_lock(pins)
         installed = publisher._producer(pins)['installation']
+        saved = _read_fixed(pins, STATE.parent / PACKAGE, 0o600, optional=True)
+        authority = None
+        if saved is not None:
+            authority, installed = _hold_companion_authority(pins, saved)
+            if authority['arguments'] != [binary_path, vendor_sha256, installation_id]:
+                fail()
         launcher = str(publisher.ROOT / 'releases' / installed['version'] / 'bin/orbis-sentinel')
         plan = companion.plan(binary, installation_id, launcher=launcher)
-        if receipt.body != companion.encoded(companion.ownership_record(plan)):
+        ownership = companion.ownership_record(plan)
+        if (receipt.body != companion.encoded(ownership)
+                or authority is not None and authority['planSha256'] != ownership['planSha256']):
             fail()
         system = CompanionSystem()
         active, pid = system.observe(plan)
