@@ -43,6 +43,27 @@ _HOST_ACTIVATION_ACTIONS = ('prepare-activation', 'arm-activation', 'collect-act
 
 
 @contextmanager
+def _recovery_writer_descriptors():
+    import resource
+
+    limit = resource.RLIMIT_NOFILE
+    soft, hard = resource.getrlimit(limit)
+    # Built-in recovery holds signed Core and Sentinel inventories across the
+    # Host, worker and verified HTTPS edge. Keep them pinned until the write
+    # finishes, while respecting the administrator's inherited hard limit.
+    target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+    if soft == resource.RLIM_INFINITY or soft >= target:
+        yield
+        return
+
+    resource.setrlimit(limit, (target, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(limit, (soft, hard))
+
+
+@contextmanager
 def _held_recovery_writer(name, *, retained_transport=False, local_renewal=False, private_renewal=False, maintenance=False):
     from contextlib import closing
     from types import ModuleType
@@ -53,7 +74,7 @@ def _held_recovery_writer(name, *, retained_transport=False, local_renewal=False
                     'recovery_tailscale_boot'):
         publication.fail()
     _root()
-    with closing(publication._Pins()) as pins:
+    with _recovery_writer_descriptors(), closing(publication._Pins()) as pins:
         evidence = None
         if retained_transport:
             if name not in ('recovery_tailscale', 'recovery_tailscale_boot', 'recovery_https_install'):

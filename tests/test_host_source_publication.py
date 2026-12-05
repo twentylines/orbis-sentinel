@@ -84,6 +84,28 @@ class Response(io.BytesIO):
 
 
 class PublicationTests(unittest.TestCase):
+    def test_recovery_writer_keeps_and_restores_inherited_descriptor_limits(self):
+        import resource
+        from orbis_sentinel import runtime
+
+        for soft, hard, expected in ((1024, 1048576, 4096), (1024, 2048, 2048),
+                                     (1024, resource.RLIM_INFINITY, 4096), (8192, 65536, None),
+                                     (1024, 1024, None), (resource.RLIM_INFINITY, resource.RLIM_INFINITY, None)):
+            with (self.subTest(soft=soft, hard=hard), mock.patch.object(resource, 'getrlimit', return_value=(soft, hard)),
+                  mock.patch.object(resource, 'setrlimit') as update):
+                with self.assertRaisesRegex(ValueError, '^scope closed$'):
+                    with runtime._recovery_writer_descriptors():
+                        if expected is not None:
+                            update.assert_called_once_with(resource.RLIMIT_NOFILE, (expected, hard))
+                        raise ValueError('scope closed')
+                if expected is None:
+                    update.assert_not_called()
+                else:
+                    self.assertEqual(update.call_args_list, [
+                        mock.call(resource.RLIMIT_NOFILE, (expected, hard)),
+                        mock.call(resource.RLIMIT_NOFILE, (soft, hard)),
+                    ])
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='publication-fixture-')
         self.addCleanup(temporary.cleanup)
