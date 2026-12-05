@@ -299,6 +299,7 @@ def _node_details(info, config, hostname):
 
 
 def _check_serve(config, port, *, relay_port=None):
+    config = _mapping(config)
     if (not {'TCP'} <= set(config) <= {'TCP', 'Web', 'Services', 'Foreground', 'AllowFunnel'}
             or any(config.get(key) not in (None, {}) for key in ('Web', 'Services', 'Foreground', 'AllowFunnel'))):
         _refuse('Tailscale Serve has additional, untrusted or public forwarding.')
@@ -352,6 +353,8 @@ def _local(directory, endpoint):
     connection = _LocalConnection(directory)
     body, _ = _request(connection, 'GET', '/localapi/v0/' + endpoint,
                        headers={'Sec-Tailscale': 'localapi', 'Accept': 'application/json'}, limit=MAX_LOCAL)
+    if endpoint == 'serve-config' and body.strip(b' \t\r\n') == b'null':
+        return None, connection.identity
     return decode(body), connection.identity
 
 

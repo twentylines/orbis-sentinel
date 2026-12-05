@@ -311,6 +311,30 @@ class TailnetPolicyCredentialTests(TestCase):
 
 
 class TailnetTransportTests(TestCase):
+    def test_local_api_accepts_unconfigured_serve_null_only_for_serve_configuration(self):
+        directory = mock.sentinel.directory
+        peer = (11, 12, 13)
+        connection = mock.Mock(identity=peer)
+        with (mock.patch.object(tailscale, '_LocalConnection', return_value=connection),
+              mock.patch.object(tailscale, '_request', return_value=(b'null\n', None)) as request):
+            self.assertEqual(tailscale._local(directory, 'serve-config'), (None, peer))
+            request.assert_called_once_with(connection, 'GET', '/localapi/v0/serve-config',
+                headers={'Sec-Tailscale': 'localapi', 'Accept': 'application/json'}, limit=tailscale.MAX_LOCAL)
+            for endpoint in ('status?peers=false', 'prefs'):
+                with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                    tailscale._local(directory, endpoint)
+            for body in (b'', b'[]', b'"null"', b'null{}', b'null\v'):
+                request.return_value = body, None
+                with self.subTest(body=body), self.assertRaises(ValueError):
+                    tailscale._local(directory, 'serve-config')
+
+    def test_active_observer_still_refuses_unconfigured_serve(self):
+        connection = mock.Mock(identity=(11, 12, 13))
+        responses = [(encoded(status()), None), (b'null\n', None)]
+        with (mock.patch.object(tailscale, '_LocalConnection', return_value=connection),
+              mock.patch.object(tailscale, '_request', side_effect=responses), self.assertRaises(ValueError)):
+            tailscale._observe_node(mock.sentinel.directory, CONFIG, HOST, PORT)
+
     def test_dedicated_node_has_pinned_identity_and_private_addresses(self):
         self.assertEqual(tailscale._node_details(status(), CONFIG, HOST), (ADDRESSES, NODE_KEY))
         for replacement in (
