@@ -1251,6 +1251,7 @@ class BootstrapDispatcherTests(unittest.TestCase):
                 self.assertNotIn('private-input-fixture', stderr.getvalue())
             self.assertEqual(dispatch.call_count, 1)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Sentinel host terminals use Linux TTY semantics')
     def test_hidden_tty_on_a_nonseekable_terminal(self):
         import pty
         import select
