@@ -357,7 +357,8 @@ def run_secondary_install(*, resume=False):
     try:
         with closing(publisher._Pins()) as sources:
             publisher._activation_lock(sources)
-            publisher._producer(sources)
+            if not resume:
+                publisher._producer(sources)
             with hold_configured_secondary_package(require_launcher=resume) as (local, package, verify):
                 system = SecondaryNativeSystem()
                 if resume:

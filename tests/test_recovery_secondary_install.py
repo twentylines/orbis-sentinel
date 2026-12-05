@@ -1,6 +1,7 @@
 """Test isolated, resumable native unit installation without a live manager."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from orbis_sentinel import recovery_secondary_broker as broker, recovery_seconda
 from orbis_sentinel import recovery_secondary_units as units, recovery_tailscale_units as relay_units
 from orbis_sentinel import recovery_https_edge as https, recovery_secondary_https_namespace as names, recovery_sessions
 from orbis_sentinel import recovery_secondary_startup as startup
+from orbis_sentinel import recovery_tailscale_companion_install as companion
 from orbis_sentinel.bootstrap_source import digest, encoded
 
 
@@ -132,6 +134,62 @@ class SecondaryInstallTests(unittest.TestCase):
         self.assertEqual(unit.stat().st_ino, first)
         self.assertIn(subject.BOOT_COMMAND, unit.read_text())
         self.assertIn('WantedBy=multi-user.target', unit.read_text())
+
+    def test_enabled_boot_uses_its_retained_launcher_after_a_collector_upgrade(self):
+        self.install()
+        folder = self.system_units / relay_units.BOOT_WANTS
+        folder.mkdir()
+        with patch.object(subject.retained, '_command',
+                side_effect=lambda *_: (folder / subject.BOOT).symlink_to('../' + subject.BOOT)):
+            subject._register_secondary_boot(self.package, lambda: None, self.native)
+        retained_launcher = Path(self.package['launcher'])
+        self.assertIn(f'{retained_launcher} {subject.BOOT_COMMAND}', (self.system_units / subject.BOOT).read_text())
+        retained = retained_launcher.parent.parent
+        current = retained.parent / '0.1.0-dev.42'
+        publisher = subject.publisher
+        boot_process = SimpleNamespace(argv=[str(retained_launcher)], flags=SimpleNamespace(isolated=True),
+                                       pycache_prefix=None, dont_write_bytecode=True)
+
+        @contextmanager
+        def selection():
+            yield {'packageBinding': self.package['binding']}, b'selected runtime', lambda: None
+
+        @contextmanager
+        def package(*, recovery_binding):
+            self.assertEqual(recovery_binding, self.package['binding'])
+            yield self.package, lambda: None
+
+        def retained_runtime(_pins, binding, *, require_launcher):
+            self.assertEqual(binding, self.package['binding'])
+            self.assertTrue(require_launcher)
+            publisher._running_from(retained)
+            return {'installation': binding}
+
+        local = SimpleNamespace(_package=package, inspect_local_startup_owner=Mock())
+        boot = {'MainPID': str(os.getpid()), 'ActiveState': 'activating'}
+        with (patch.object(publisher, 'sys', boot_process),
+              patch.object(publisher, '__file__', str(retained / 'src/orbis_sentinel/host_source_publication.py')),
+              patch.object(publisher, '_activation_lock'),
+              patch.object(publisher, '_producer', side_effect=lambda _pins: publisher._running_from(current)) as producer,
+              patch.object(startup, '_held_launch_files', selection),
+              patch.object(startup.retained, '_retained_runtime', side_effect=retained_runtime) as held,
+              patch.object(startup.retained, 'EdgeInstall', return_value=local),
+              patch.object(subject, 'SecondaryNativeSystem', return_value=self.native),
+              patch.object(subject.retained.EdgeSystem, '_show', return_value=boot),
+              patch.object(companion, '_require_daemon_context'),
+              patch.object(companion, 'resume_companion') as resume_companion,
+              patch.object(subject, 'enable_secondary_native', return_value={'phase': 'tailscale-recovery-listening'}) as start,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(subject.run_secondary_install(resume=True), 0)
+            held.assert_called_once()
+            resume_companion.assert_called_once_with(local, self.primary['installation_id'])
+            start.assert_called_once()
+            self.assertIs(start.call_args.args[0], self.package)
+            self.assertTrue(start.call_args.kwargs['resume'])
+            producer.assert_not_called()
+            self.assertEqual(subject.run_secondary_install(), 1)
+            producer.assert_called_once()
+            self.assertEqual(start.call_count, 1)
 
     def test_local_install_retries_the_exact_files_and_leaves_remote_relay_inactive(self):
         self.native.start.side_effect = OSError('fixture interrupted before local startup')
