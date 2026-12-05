@@ -7,7 +7,8 @@ from . import host_source_publication as publisher, recovery_https_install as re
 from . import recovery_secondary_units as units
 from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fail, hash_value
 from .recovery_secondary_admission import (
-    CurrentSecondaryProvision, hold_retained_secondary_launch_approval, hold_secondary_launch_approval, publish_initial,
+    CurrentSecondaryProvision, hold_active_transport, hold_retained_secondary_launch_approval,
+    hold_secondary_launch_approval, publish_initial,
 )
 from .recovery_secondary_credential_writer import LAUNCH, prepare_secondary_launch_credentials
 from .recovery_secondary_credentials import SecondaryEdgeActivationProof
@@ -215,8 +216,8 @@ def reviewed_host_scope(package, review, inspect_scope):
     return scope
 
 
-def publish_secondary_startup(*, package, verify_package, inspect_primary, policy_inputs, system=None):
-    """Publish independent browser admission after matching the live service and tailnet policy."""
+def publish_secondary_startup(*, package, verify_package, inspect_primary, policy_inputs, system=None, resume=False):
+    """Publish or revalidate browser admission against the live service and tailnet policy."""
     with _held_launch_files() as (selected, record, verify_files):
         operation, approved_sha = selected['operationId'], selected['approvalSha256']
         with hold_retained_secondary_launch_approval(operation, approved_sha) as (approval, _):
@@ -247,6 +248,12 @@ def publish_secondary_startup(*, package, verify_package, inspect_primary, polic
 
                 yield observe
 
+            if resume:
+                # The boot caller already holds a shared lock on this reviewed admission.
+                with hold_active_transport(verify_current) as transport:
+                    if transport.approval_sha256 != approved_sha:
+                        fail()
+                    return transport.admission
             return publish_initial(operation, approved_sha, verify_current)
 
 

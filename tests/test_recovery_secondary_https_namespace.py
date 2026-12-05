@@ -258,6 +258,9 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
             with patch.object(startup, 'hold_secondary_https_activation', live_witness):
                 publish = partial(startup.publish_secondary_startup, package=package, verify_package=lambda: None,
                                   inspect_primary=lambda: self.current, policy_inputs=policy_inputs)
+                with startup._held_startup_selection(), self.assertRaises(ValueError):
+                    publish(resume=True)
+                self.assertFalse((store / 'active').exists())
                 policy.return_value = '2' * 64
                 with self.assertRaises(ValueError):
                     publish()
@@ -266,6 +269,26 @@ class SecondaryHttpsNamespaceTests(unittest.TestCase):
                 installed = publish()
                 self.assertTrue((store / 'active').is_symlink())
                 self.assertEqual(installed.origin, self.public['origin'])
+                admission_files = self.snapshot()
+                with startup._held_startup_selection():
+                    # The signed boot caller already holds this exact shared lock.
+                    with self.assertRaises(BlockingIOError):
+                        publish()
+                    self.assertEqual(publish(resume=True), installed)
+                    policy.return_value = '2' * 64
+                    with self.assertRaises(ValueError):
+                        publish(resume=True)
+                    policy.return_value = '1' * 64
+
+                    @contextmanager
+                    def mismatched_approval(verify_current):
+                        with admission.hold_active_transport(verify_current) as transport:
+                            yield replace(transport, approval_sha256='0' * 64)
+
+                    with (patch.object(startup, 'hold_active_transport', mismatched_approval),
+                          self.assertRaises(ValueError)):
+                        publish(resume=True)
+                self.assertEqual(self.snapshot(), admission_files)
             relay_plan = secondary_relay.unit_plan(package, 19443, host_scope='b' * 64)
             self.assertEqual(relay_plan['listen'], '127.0.0.1:19443')
             self.assertEqual({Path(name).name for name in relay_plan['files']},

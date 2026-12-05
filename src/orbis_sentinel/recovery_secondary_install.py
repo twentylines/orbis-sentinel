@@ -203,7 +203,7 @@ def enable_secondary_native(package, verify_package, inspect_primary, *, system=
     plan = install_secondary_native(package, verify_package, system=system, resume=resume, host_scope=host_scope)
     admission = publish_secondary_startup(package=package, verify_package=verify_package,
                                           inspect_primary=inspect_primary, policy_inputs=relay.INPUTS,
-                                          system=observation_system)
+                                          system=observation_system, resume=resume)
     with _held_startup_selection() as (selected, launch, review, _, verify_launch):
         if (_native_plan(package, selected, launch, review, host_scope=host_scope) != plan
                 or admission.origin != review['tailscaleProfile']['origin']):
