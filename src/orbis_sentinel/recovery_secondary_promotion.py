@@ -2,12 +2,13 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
+import errno
 import fcntl
 from http.client import HTTPException
 import os
 import stat
 import subprocess
-from time import time
+from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 
 from . import host_source_publication as publisher, recovery_https_install as retained
@@ -477,9 +478,23 @@ class _Transaction:
 
 
 @contextmanager
-def _hold_promotion_store():
+def _hold_promotion_store(*, wait_for_readers=False):
     with PrivateDirectory(admission.STORE.parent) as parent, _subdirectory(parent, admission.STORE.name) as store:
-        fcntl.flock(store.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = monotonic() + 2 if wait_for_readers else None
+        while True:
+            try:
+                fcntl.flock(store.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if deadline is None or error.errno != errno.EAGAIN:
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise
+                sleep(min(0.1, remaining))
+        if wait_for_readers:
+            parent.verify()
+            store.verify()
         live = True
 
         def verify():

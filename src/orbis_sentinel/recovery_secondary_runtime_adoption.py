@@ -3,7 +3,6 @@
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
-import ssl
 import subprocess
 
 from . import host_source_publication as publisher, recovery_https_install as retained, recovery_secondary_admission as admission
@@ -207,7 +206,8 @@ def _apply_adoption(previous, candidate, selection, launch, review, host_scope, 
     def change(*, adopting):
         nonlocal expected_active
         desired = {path: after if adopting else before for path, _, before, after in mutable}
-        with (_hold_promotion_store() as (_, store, verify_store), PrivateDirectory(ns.state) as protected,
+        with (_hold_promotion_store(wait_for_readers=not adopting) as (_, store, verify_store),
+              PrivateDirectory(ns.state) as protected,
               _subdirectory(protected, 'native-install') as install, _subdirectory(store, 'operations') as operations,
               _subdirectory(operations, source_operation) as published,
               PrivateFile(published, 'review.json', 16384) as approved_review,
@@ -326,6 +326,21 @@ def _apply_adoption(previous, candidate, selection, launch, review, host_scope, 
     return 'runtime-adopted'
 
 
+def _verify_after_adoption(verify_ordinary, hold_repair_authority, verify_selected, expected_launcher, system):
+    if verify_ordinary(report_unreachable=True):
+        return True
+    with hold_repair_authority() as (plan, verify):
+        if plan['package']['launcher'] != expected_launcher:
+            fail()
+        opened = native.reopen_secondary_https_socket(plan, verify, system=system)
+    try:
+        return verify_ordinary(probe=native._wait_signed_out_secondary)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        if opened:
+            native.stop_reopened_secondary_https_socket(plan, verify_selected, system=system)
+        raise
+
+
 def adopt_installed_secondary_runtime(local):
     """Use the existing signed-runtime adoption command for an eligible secondary."""
     if not os.path.lexists(admission.STORE / 'active'):
@@ -368,7 +383,7 @@ def adopt_installed_secondary_runtime(local):
                     fail()
                 yield startup._plan(package, launch, observed, review['tailscaleProfile']), verify
 
-    def verify_ordinary(*, report_unreachable=False):
+    def verify_ordinary(*, report_unreachable=False, probe=native._signed_out_secondary):
         with (startup.hold_configured_secondary_package(require_launcher=False) as (runtime, package, verify_package),
               startup._held_startup_selection() as (observed, current, policy, _, verify),
               hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'], predecessor,
@@ -378,8 +393,8 @@ def adopt_installed_secondary_runtime(local):
                 fail()
             startup._require_local_owner(predecessor, runtime.inspect_local_predecessor)
             try:
-                native._signed_out_secondary(staged, review['tailscaleProfile'])
-            except (ConnectionRefusedError, ConnectionResetError, ssl.SSLEOFError):
+                probe(staged, review['tailscaleProfile'])
+            except native.STARTUP_TRANSPORT_ERRORS:
                 if report_unreachable:
                     return False
                 raise
@@ -394,38 +409,22 @@ def adopt_installed_secondary_runtime(local):
                     fail()
             return True
 
-    def verify_before():
-        def verify():
-            verify_previous()
-            verify_candidate()
-            return True
+    def verify_selected():
+        verify_previous()
+        verify_candidate()
+        return True
 
+    def verify_before():
         plan = startup._plan(previous, launch, selection, review['tailscaleProfile'])
-        if not native.secondary_https_start_limit_hit(plan, verify, system=system):
+        if not native.secondary_https_start_limit_hit(plan, verify_selected, system=system):
             return verify_ordinary()
         with hold_repair_authority() as (installed, check):
             if installed != plan or not native.secondary_https_start_limit_hit(installed, check, system=system):
                 fail()
         return True
 
-    def verify_after():
-        if verify_ordinary(report_unreachable=True):
-            return True
-        with hold_repair_authority() as (plan, verify):
-            if plan['package']['launcher'] != candidate['launcher']:
-                fail()
-            opened = native.reopen_secondary_https_socket(plan, verify, system=system)
-        try:
-            return verify_ordinary()
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            if opened:
-                def verify_selected():
-                    verify_previous()
-                    verify_candidate()
-                    return True
-
-                native.stop_reopened_secondary_https_socket(plan, verify_selected, system=system)
-            raise
+    def verify_after(expected_launcher):
+        return _verify_after_adoption(verify_ordinary, hold_repair_authority, verify_selected, expected_launcher, system)
 
     with (local._package(recovery_binding=binding) as (previous, verify_previous),
           local._package() as (candidate, verify_candidate)):
@@ -436,15 +435,11 @@ def adopt_installed_secondary_runtime(local):
         with hold_adopted_runtime(local, previous, selection, encoded(launch)) as (effective, verify_effective):
             if effective['launcher'] != previous['launcher']:
                 verify_effective()
-                if not verify_after():
+                if not verify_after(effective['launcher']):
                     fail()
                 return 'runtime-current'
 
-        def verify_source():
-            verify_previous()
-            verify_candidate()
-
         scope = startup.reviewed_host_scope(previous, review, local.inspect_local_startup_scope)
         return adopt_secondary_runtime(previous, candidate, selection, launch, review, scope,
-                                       verify_source, verify_ordinary, system=system,
-                                       verify_before=verify_before, verify_after=verify_after)
+                                       verify_selected, verify_ordinary, system=system, verify_before=verify_before,
+                                       verify_after=lambda: verify_after(candidate['launcher']))

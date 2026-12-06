@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import stat
 import subprocess
 import sys
@@ -43,6 +44,7 @@ SOCKET_LIMITED = ('failed', 'failed', 'service-start-limit-hit')
 UNIT_INACTIVE = ('inactive', 'dead', 'success')
 SOCKET_ACTIVE = {('active', 'listening', 'success'), ('active', 'running', 'success')}
 SERVICE_AVAILABLE = {UNIT_INACTIVE, ('active', 'running', 'success'), ('activating', 'start', 'success')}
+STARTUP_TRANSPORT_ERRORS = (ConnectionRefusedError, ConnectionResetError, TimeoutError, ssl.SSLEOFError)
 
 
 def _native_plan(package, selected, launch, review, *, host_scope=None):
@@ -294,6 +296,18 @@ def _signed_out_secondary(staged, config):
         fail()
 
 
+def _wait_signed_out_secondary(staged, config, *, window=16, retry_errors=STARTUP_TRANSPORT_ERRORS):
+    deadline = time.monotonic() + window
+    while True:
+        try:
+            return _signed_out_secondary(staged, config)
+        except retry_errors:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.1, remaining))
+
+
 def enable_secondary_native(package, verify_package, inspect_primary, *, system=None, observation_system=None,
                             resume=False, host_scope=None):
     """Start the private provider relay only after the signed-out gateway responds."""
@@ -312,15 +326,7 @@ def enable_secondary_native(package, verify_package, inspect_primary, *, system=
                                          primary, lambda: _require_local_owner(primary, inspect_primary),
                                          verify_public=True, selected=True) as staged:
             # The existing paired worker reconciles the selected secondary listener.
-            deadline = time.monotonic() + 8
-            while True:
-                try:
-                    _signed_out_secondary(staged, review['tailscaleProfile'])
-                    break
-                except (OSError, ValueError):
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.1)
+            _wait_signed_out_secondary(staged, review['tailscaleProfile'], window=8, retry_errors=(OSError, ValueError))
             verify_package()
             verify_launch()
             system.locate_units(plan)

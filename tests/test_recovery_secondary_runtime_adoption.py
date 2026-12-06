@@ -1,13 +1,16 @@
 """Compare, adopt and restore only the signed secondary launcher effects."""
 
 from contextlib import contextmanager
+import errno
 import fcntl
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from orbis_sentinel import recovery_secondary_admission as admission, recovery_secondary_install as native
 from orbis_sentinel import recovery_secondary_runtime_adoption as adoption, recovery_secondary_startup as startup
+from orbis_sentinel import recovery_secondary_promotion as promotion
 from orbis_sentinel.bootstrap_source import digest
 import test_recovery_secondary_native_actuator as fixtures
 from test_recovery_secondary_pre_cas_broker import InterruptedPublication
@@ -121,6 +124,37 @@ class RuntimeAdoptionTests(unittest.TestCase):
         self.assertEqual(self.apply(verify), 'runtime-restored')
         self.assertEqual(self.launchers, [self.previous['launcher'], self.candidate['launcher'], self.previous['launcher']])
         self.assertEqual({path: path.read_bytes() for path in expected}, expected)
+        self.assertEqual(self.active.lstat().st_ino, self.inode)
+
+    def test_rollback_waits_for_a_real_reader_and_does_not_retry_transaction_errors(self):
+        _, mutable, _ = self.plan()
+        expected = {path: before for path, _, before, _ in mutable}
+        fd = os.open(admission.STORE, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+
+        def failed_probe():
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            raise TimeoutError('cold secondary fixture')
+
+        def release_reader(_):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+        with patch.object(promotion, 'sleep', side_effect=release_reader) as pause:
+            self.assertEqual(self.apply(verify_after=failed_probe), 'runtime-restored')
+            pause.assert_called_once()
+        self.assertEqual({path: path.read_bytes() for path in expected}, expected)
+        self.assertEqual(self.active.lstat().st_ino, self.inode)
+
+        with patch.object(promotion, 'sleep') as pause, self.assertRaises(BlockingIOError):
+            with promotion._hold_promotion_store(wait_for_readers=True):
+                raise BlockingIOError(errno.EAGAIN, 'fixture body')
+        pause.assert_not_called()
+
+        with (patch.object(promotion, 'monotonic', side_effect=[10, 12]), patch.object(promotion, 'sleep') as pause,
+              self.assertRaises(BlockingIOError)):
+            self.apply(verify_after=failed_probe)
+        pause.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in expected}, {path: after for path, _, _, after in mutable})
         self.assertEqual(self.active.lstat().st_ino, self.inode)
 
     def test_failed_retained_https_requires_authority_before_switch_and_trusted_candidate_after(self):

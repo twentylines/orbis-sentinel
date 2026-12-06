@@ -1,11 +1,15 @@
 """Exercise scoped secondary HTTPS unit repair without a live manager."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import ssl
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
 from orbis_sentinel import recovery_secondary_install as native
+from orbis_sentinel import recovery_secondary_runtime_adoption as adoption
 from orbis_sentinel import recovery_secondary_units as units
 from orbis_sentinel import recovery_sessions
 from orbis_sentinel.bootstrap_source import digest
@@ -35,7 +39,8 @@ class SecondaryUnitRepairTests(unittest.TestCase):
             self.socket: self.unit(self.socket, str(self.drop_in),
                                    ('failed', 'failed', 'service-start-limit-hit')),
         }
-        self.plan = {'schema': units.SCHEMA, 'files': {}}
+        self.launcher = '/opt/orbis-sentinel/releases/0.1.0-dev.54/bin/orbis-sentinel'
+        self.plan = {'schema': units.SCHEMA, 'files': {}, 'package': {'launcher': self.launcher}}
         for path in (self.root / self.service, self.root / self.socket, self.drop_in):
             body = f'# Reviewed {path.name}\n'
             path.write_text(body)
@@ -151,6 +156,54 @@ class SecondaryUnitRepairTests(unittest.TestCase):
         with patch.object(native.retained, '_command') as manager:
             native.SecondaryNativeSystem.reset_secondary_https_start_limit()
         manager.assert_called_once_with(native.retained.SYSTEMCTL, 'reset-failed', self.service, self.socket)
+
+    @contextmanager
+    def repair_authority(self):
+        yield self.plan, self.verify
+
+    def test_owned_repair_waits_for_cold_tls_and_keeps_an_already_active_socket(self):
+        staged = SimpleNamespace(origin='https://fixture.example:9443', certificate_sha256='b' * 64,
+                                 verify=self.verify)
+        response = (200, b'{"authenticated":false}', [('Set-Cookie', native.SECONDARY_COOKIE_PREFIX + 'binding=fixture')],
+                    staged.certificate_sha256)
+
+        def ordinary(*, report_unreachable=False, probe=native._signed_out_secondary):
+            try:
+                probe(staged, {})
+            except ConnectionRefusedError:
+                if report_unreachable:
+                    return False
+                raise
+            return True
+
+        for cold in (True, False):
+            with (self.subTest(reopened=cold),
+                  patch.object(native, '_tls_get', side_effect=[ConnectionRefusedError(), TimeoutError(), response]) as wire,
+                  patch.object(native.time, 'sleep') as pause):
+                self.assertTrue(adoption._verify_after_adoption(
+                    ordinary, self.repair_authority, self.verify, self.launcher, self.manager))
+                self.assertEqual(wire.call_count, 3)
+                pause.assert_called_once()
+        self.manager.start.assert_called_once_with(self.socket)
+        self.manager.stop.assert_not_called()
+
+    def test_existing_invalid_certificate_refuses_before_native_repair(self):
+        ordinary = Mock(side_effect=ssl.SSLCertVerificationError(1, 'fixture untrusted leaf'))
+        authority = Mock(side_effect=AssertionError('unexpected repair authority'))
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            adoption._verify_after_adoption(ordinary, authority, self.verify, self.launcher, self.manager)
+        ordinary.assert_called_once_with(report_unreachable=True)
+        authority.assert_not_called()
+        self.manager.start.assert_not_called()
+        self.manager.stop.assert_not_called()
+
+    def test_repaired_socket_readiness_retries_past_eight_seconds_and_refuses_at_sixteen(self):
+        with (patch.object(native, '_signed_out_secondary', side_effect=TimeoutError) as probe,
+              patch.object(native.time, 'monotonic', side_effect=[100, 109, 116]),
+              patch.object(native.time, 'sleep') as pause, self.assertRaises(TimeoutError)):
+            native._wait_signed_out_secondary(None, None)
+        self.assertEqual(probe.call_count, 2)
+        pause.assert_called_once()
 
 
 if __name__ == '__main__':
