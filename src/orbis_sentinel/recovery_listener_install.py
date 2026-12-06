@@ -22,15 +22,17 @@ from .bootstrap_source import (LISTENER_RECEIPT_FILE, BUILTIN_LISTENER_RECEIPT, 
                                PAIRED_TRANSPORT_FILE, listener_review_binding)
 from .recovery_config import RecoveryConfig, builtin_effective_profile
 from .recovery_https_edge import LOCAL_INGRESS, LOCAL_UPSTREAM_PORT, TAILSCALE_INGRESS, loopback_ingress
+from . import recovery_sessions
 from .recovery_sessions import _LISTENER_SETUP_STORE as STORE_BINDING
 from .recovery_worker import validate_capability
 from .recovery_worker_provision import WorkerProvision, _docker_output, _read, _subdirectory, require_retained_worker
-from .writer_journal import mount_id, seal
+from .writer_journal import directory_seal, mount_id, seal
 
 OPERATIONS = 'recovery-listener-install-operations'
 SETUP_CONFIG = Path('/etc/orbis-sentinel/recovery-setup.json')
 RECOVERY_CONFIG = floor.RECOVERY_ROOT / 'config.json'
 PROC_ROOT = Path('/proc')
+SYSTEM_BIN = Path('/usr/bin')
 RECEIPT_FILE = LISTENER_RECEIPT_FILE
 STATUS_SOCKET = '/run/orbis-sentinel/api.sock'
 MARKER = 'orbis.sentinel-recovery-listener-setup.v1'
@@ -1703,6 +1705,50 @@ def _approved_root_listener_profile(plan,intent,state,adopted):
     return effective
 
 
+def _system_python_at(directory):
+    name = 'python3'
+    selector = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if stat.S_ISLNK(selector.st_mode):
+        name = os.readlink(name, dir_fd=directory).removeprefix('/usr/bin/')
+        if selector.st_uid != recovery_sessions._OWNER_UID or not re.fullmatch(r'python3\.[0-9]+', name):
+            fail()
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        identity = seal(info)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != recovery_sessions._OWNER_UID
+                or info.st_nlink != 1 or info.st_size <= 0
+                or not info.st_mode & stat.S_IXUSR or info.st_mode & 0o7022
+                or seal(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity
+                or seal(os.stat('python3', dir_fd=directory, follow_symlinks=False)) != seal(selector)):
+            fail()
+        return seal(selector), identity, mount_id(fd)
+    finally:
+        os.close(fd)
+
+
+def _listener_system_python(process, pins, executable):
+    host = _system_python_at(pins.directory(SYSTEM_BIN))
+    directories = []
+    with ExitStack() as stack:
+        parent = process
+        for name in ('root', 'usr', 'bin'):
+            # Only the kernel procfs root link may be followed.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            if name != 'root':
+                flags |= os.O_NOFOLLOW
+            parent = os.open(name, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+            info = os.fstat(parent)
+            if info.st_uid != recovery_sessions._OWNER_UID or info.st_mode & 0o022:
+                fail()
+            directories.append((directory_seal(info), mount_id(parent)))
+        service = _system_python_at(parent)
+        if host[1] != service[1] or seal(os.stat('exe', dir_fd=process)) != host[1] or seal(executable) != host[1]:
+            fail()
+    return host, directories, service
+
+
 def _observed_root_listener(plan,intent,system,adopted):
     from .recovery_https_install import socket_identity
 
@@ -1710,8 +1756,9 @@ def _observed_root_listener(plan,intent,system,adopted):
     observed = intent['recovery']
     arguments = _approved_root_listener_profile(plan,intent,state,adopted)
     path = PROC_ROOT/state['MainPID']
-    fd = os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
-    try:
+    with ExitStack() as stack:
+        fd = os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        stack.callback(os.close, fd)
         def take(name,limit):
             descriptor = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd)
             with os.fdopen(descriptor,'rb') as source:
@@ -1723,20 +1770,28 @@ def _observed_root_listener(plan,intent,system,adopted):
         expected = b'\0'.join(os.fsencode(part) for part in arguments)+b'\0'
         executable = os.stat('exe',dir_fd=fd)
         if (len(fields) < 20 or not fields[19].isdigit() or int(fields[19]) <= 0
-                or [executable.st_dev,executable.st_ino] != observed['process']['executableIdentity']
                 or take('cmdline',4096) != expected
                 or [item for item in take('environ',8192).split(b'\0') if item.startswith(b'INVOCATION_ID=')]
                 != [b'INVOCATION_ID='+state['InvocationID'].encode('ascii')]
                 or not os.path.samestat(os.fstat(fd),path.stat())):
             fail()
+        identity = [executable.st_dev, executable.st_ino]
+        rotated = identity != observed['process']['executableIdentity']
+        if rotated:
+            pins = stack.enter_context(closing(publisher._Pins()))
+            python_custody = _listener_system_python(fd, pins, executable)
         port = socket_identity(state['MainPID'],'127.0.0.1',plan['listenPort'])
         if system.listener_profile() != state:
             fail()
+        if rotated:
+            current = take('stat',4096).rsplit(b') ',1)[-1].split()
+            if (current[19:20] != fields[19:20] or not os.path.samestat(os.fstat(fd),path.stat())
+                    or _listener_system_python(fd, pins, executable) != python_custody):
+                fail()
+            pins.verify()
         process = {'pid':int(state['MainPID']),'invocationId':state['InvocationID'],'startTicks':int(fields[19]),
-                   'executableIdentity':[executable.st_dev,executable.st_ino]}
+                   'executableIdentity':identity}
         return process,port
-    finally:
-        os.close(fd)
 
 
 def _outside_live(plan,intent,*,rotated=False):

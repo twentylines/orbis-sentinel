@@ -2448,6 +2448,11 @@ class EdgeInstall:
                     if ('maintenanceTemplates' not in package or previous is not None
                             and _version_order(package['binding']['version']) <= _version_order(previous.binding['version'])):
                         return {'phase':'runtime-upgrade-required'}
+                    # The installer archives the previous activation. Retain
+                    # the verified current one before reviewing its runtime.
+                    authorize()
+                    verify()
+                    _retain_runtime(root, package)
                     prior = previous.receipt if previous is not None else None
                     target = _runtime_candidate(pins,marker_raw,plan,public.package['binding'],package['binding'],
                                                 previous=digest(prior) if prior is not None else None)

@@ -1334,6 +1334,60 @@ class ListenerInstallTests(unittest.TestCase):
         self.start(mock.patch.object(https,'_retained_runtime',side_effect=retained))
         return https.EdgeInstall(lambda:None,system=listener._edge_system()),journal,plan,actions,targets[0]
 
+    def test_runtime_switch_retains_first_selected_signed_activation(self):
+        https = recovery_https_install
+        signed = https.publisher
+        real_retained = https._retained_runtime
+        writer, _, _, actions, target = self._live_runtime_switch()
+        fixture_retained = https._retained_runtime.side_effect
+        old, new, _, _ = self._signed_recovery_packages()
+
+        state = self.base / 'sentinel-activation'
+        state.mkdir(mode=0o700)
+        self.start(mock.patch.object(signed, 'STATE', state))
+        self.start(mock.patch.object(recovery_sessions, '_OWNER_UID', os.getuid()))
+        self.start(mock.patch.object(signed, '_runtime_payload', return_value=Path(target['launcher']).parent.parent))
+        identifier = 'a' * 32
+        activation = {'schema': 'orbis-sentinel.activation.v1', 'id': identifier, 'phase': 'complete',
+                      'candidate': new, 'previous': old, 'previousUnits': {}}
+        active = encoded(activation)
+        admitted = encoded({**activation, 'phase': 'prepared'})
+        advice = state / ('admission-' + identifier + '.json')
+        archive = state / ('result-' + identifier + '.json')
+        self.write_private(state / 'activation.json', active)
+        self.write_private(advice, admitted)
+        target['producer'] = {'activationId': identifier, 'installation': new,
+                              'activationSha256': digest(active), 'admissionSha256': digest(admitted)}
+        closure = https._runtime_closure_path(target['binding'])
+
+        def retained(pins, binding, *, require_launcher=False):
+            if binding == target['binding']:
+                return real_retained(pins, binding, require_launcher=require_launcher)
+            return fixture_retained(pins, binding, require_launcher=require_launcher)
+
+        original_attachment = (https.STATE / https.ATTACHMENT).read_bytes()
+        listener_restarts = actions.count(('restart', self.unit.name))
+        edge_restarts = actions.count(('restart', https.SERVICE))
+        with mock.patch.object(https, '_retained_runtime', side_effect=retained):
+            with closing(signed._Pins()) as pins:
+                self.assertIsNone(real_retained(pins, target['binding']))
+            self.write_private(advice, encoded({**activation, 'phase': 'prepared', 'previousUnits': {'changed': True}}))
+            with self.subTest(admitted=False):
+                with self.assertRaises(ValueError):
+                    writer.adopt_runtime()
+                self.assertFalse(archive.exists())
+                self.assertFalse(closure.exists())
+            self.write_private(advice, admitted)
+
+            self.assertEqual(writer.adopt_runtime(), {'phase': 'runtime-verified'})
+            self.assertEqual(archive.read_bytes(), active)
+            self.assertEqual(decode(closure.read_bytes()), target['producer'])
+            self.assertEqual(decode((https.STATE / https.RUNTIME_ADOPTION).read_bytes())['successor'], target['binding'])
+            self.assertEqual(writer.adopt_runtime(), {'phase': 'runtime-current'})
+        self.assertEqual(actions.count(('restart', self.unit.name)), listener_restarts + 1)
+        self.assertEqual(actions.count(('restart', https.SERVICE)), edge_restarts + 1)
+        self.assertEqual((https.STATE / https.ATTACHMENT).read_bytes(), original_attachment)
+
     def test_runtime_switch_recovers_after_lost_listener_restart_reply(self):
         https = recovery_https_install
         writer,journal,_,actions,target = self._live_runtime_switch()
@@ -1471,6 +1525,69 @@ class ListenerInstallTests(unittest.TestCase):
         self.assertEqual(writer.export_ca(public['operationId'])['caCertificateSha256'],expected_ca)
         self.assertEqual(writer.export_ca(anchor['generation'])['caCertificateSha256'],expected_ca)
         self.assertEqual(listener.read_setup_receipt(self.recovery,review),receipt)
+
+    def test_root_listener_rechecks_rotated_system_python_without_rebinding_initial_approval(self):
+        arguments,journal,plan,_,_ = self.paired_fixture(local=True,initial=True)
+        self.assertEqual(self.actor.apply_builtin(*arguments)['phase'],'listener-verified')
+        intent = decode((journal/'intent.json').read_bytes())
+        system = SimpleNamespace(listener_profile=self.paired_listener_profile)
+        proc = listener.PROC_ROOT/str(self.process['pid'])
+        host = self.base/'system'
+        binary = host/'usr/bin'
+        binary.mkdir(parents=True)
+        interpreter = binary/'python3.12'
+        interpreter.write_bytes(b'current Python')
+        interpreter.chmod(0o755)
+        (binary/'python3').symlink_to(interpreter.name)
+        (proc/'root').symlink_to(host)
+        with (mock.patch.object(recovery_sessions, '_OWNER_UID', os.getuid()),
+              mock.patch.object(listener, 'SYSTEM_BIN', binary)):
+            process, endpoint = listener._observe_root_listener(plan,intent,system)
+            self.assertEqual(process,intent['recovery']['process'])
+            (proc/'exe').unlink()
+            (proc/'exe').symlink_to(interpreter)
+            process, port = listener._observe_root_listener(plan,intent,system)
+            info = interpreter.stat()
+            self.assertEqual(process,{**intent['recovery']['process'], 'executableIdentity': [info.st_dev, info.st_ino]})
+            self.assertEqual(port, endpoint)
+            with mock.patch.object(listener, '_edge_system', return_value=system), self.assertRaises(ValueError):
+                listener._root_listener_live(plan,intent)
+
+            with self.subTest('writable interpreter'):
+                interpreter.chmod(0o775)
+                with self.assertRaises(ValueError):
+                    listener._observe_root_listener(plan,intent,system)
+                interpreter.chmod(0o755)
+
+            foreign = self.base/'foreign/usr/bin'
+            foreign.mkdir(parents=True)
+            foreign_python = foreign/'python3'
+            foreign_python.write_bytes(b'foreign Python')
+            foreign_python.chmod(0o755)
+            with self.subTest('foreign process executable'):
+                (proc/'exe').unlink()
+                (proc/'exe').symlink_to(foreign_python)
+                with self.assertRaises(ValueError):
+                    listener._observe_root_listener(plan,intent,system)
+                (proc/'exe').unlink()
+                (proc/'exe').symlink_to(interpreter)
+
+            with self.subTest('service root resolves another interpreter'):
+                (proc/'root').unlink()
+                (proc/'root').symlink_to(foreign.parent.parent)
+                with self.assertRaises(ValueError):
+                    listener._observe_root_listener(plan,intent,system)
+                (proc/'root').unlink()
+                (proc/'root').symlink_to(host)
+
+            def change_during_socket_check(*args):
+                (proc/'exe').unlink()
+                (proc/'exe').symlink_to(foreign_python)
+                return endpoint
+
+            with (mock.patch.object(recovery_https_install, 'socket_identity', side_effect=change_during_socket_check),
+                  self.assertRaises(ValueError)):
+                listener._observe_root_listener(plan,intent,system)
 
     def test_recovery_runtime_selection_preserves_both_original_approvals(self):
         https = recovery_https_install
