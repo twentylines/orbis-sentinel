@@ -294,7 +294,7 @@ assert resource.getrlimit(resource.RLIMIT_NOFILE) == (limit, hard)
             self.hook(locator)
         return Response(self.bodies[locator], self.targets.get(locator, locator))
 
-    def _install_edge_runtime_fixture(self):
+    def _install_edge_runtime_fixture(self, *, https_writer=b'RENEWAL_RUNTIME = None\n'):
         evidence_doc = publication._json(self.activation)
         installation = evidence_doc['candidate']
         manifest = self.package / 'release.json'
@@ -302,7 +302,7 @@ assert resource.getrlimit(resource.RLIMIT_NOFILE) == (limit, hard)
         members = {
             **{name:b'fixture recovery edge member\n' for name in https.EDGE_PACKAGE_MEMBERS},
             'src/orbis_sentinel/recovery_tailscale.py': b'RETAINED_RELAY = True\n',
-            'src/orbis_sentinel/recovery_https_install.py': b'RENEWAL_RUNTIME = None\n',
+            'src/orbis_sentinel/recovery_https_install.py': https_writer,
         }
         self.directory(self.package / 'packaging', 0o755)
         for member, body in members.items():
@@ -316,6 +316,38 @@ assert resource.getrlimit(resource.RLIMIT_NOFILE) == (limit, hard)
         edge_root = self.directory(self.state / 'recovery-https')
         self.start(mock.patch.object(https, 'STATE', edge_root))
         return evidence_doc, edge_root, https._edge_package_binding(installation)
+
+    def test_held_https_adoption_passes_the_canonical_secondary_owner(self):
+        from dataclasses import fields
+        from orbis_sentinel import recovery_secondary_runtime_adoption as adoption
+        from orbis_sentinel import recovery_secondary_startup as startup
+
+        self._install_edge_runtime_fixture(https_writer=Path(https.__file__).read_bytes())
+        custody = {field.name: 'a' * 64 for field in fields(https.LocalRecoveryPredecessor)}
+        canonical = https.LocalRecoveryPredecessor(**custody)
+        host_scope = 'b' * 64
+
+        with (mock.patch('orbis_sentinel.collector_execution._root'),
+              runtime._held_recovery_writer('recovery_https_install') as (held, verify)):
+            held_owner = held.LocalRecoveryPredecessor(**custody)
+
+            def secondary(writer):
+                self.assertIs(writer.verify_package, verify)
+                verify()
+                self.assertEqual(startup.reviewed_host_scope(
+                    {'relayTemplates': {}}, {'localPredecessor': custody}, writer.inspect_local_startup_scope),
+                    host_scope)
+                self.assertIs(type(writer), https.EdgeInstall)
+                self.assertIs(type(writer.system), https.EdgeSystem)
+                return 'runtime-adopted'
+
+            with (mock.patch.object(held.EdgeInstall, 'adopt_runtime', return_value={'phase': 'runtime-current'}),
+                  mock.patch.object(held.EdgeInstall, 'inspect_local_startup_scope', return_value=(held_owner, host_scope)),
+                  mock.patch.object(https.EdgeInstall, 'inspect_local_startup_scope', return_value=(canonical, host_scope)),
+                  mock.patch('orbis_sentinel.recovery_tailscale_units.secondary_host_scope_required', return_value=True),
+                  mock.patch.object(adoption, 'adopt_installed_secondary_runtime', side_effect=secondary)):
+                self.assertEqual(held.run('adopt-runtime', None, None, None, verify_package=verify),
+                                 {'phase': 'runtime-verified'})
 
     def test_legacy_edge_recovers_archived_activation_without_a_runtime_closure(self):
         activation, edge_root, binding = self._install_edge_runtime_fixture()

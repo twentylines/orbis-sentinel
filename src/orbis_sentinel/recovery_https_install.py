@@ -3883,13 +3883,15 @@ class EdgeInstall:
 
 def run(action, operation, review, approval, *, verify_package):
     if action == 'adopt-runtime':
+        from . import recovery_https_install as canonical
         from .recovery_secondary_runtime_adoption import adopt_installed_secondary_runtime
 
         writer = EdgeInstall(verify_package)
         result = writer.adopt_runtime()
         if result['phase'] not in ('runtime-inactive', 'runtime-current', 'runtime-verified'):
             return result
-        secondary = adopt_installed_secondary_runtime(writer)
+        # The held primary writer has distinct class identities, including its system observer.
+        secondary = adopt_installed_secondary_runtime(canonical.EdgeInstall(verify_package))
         if secondary == 'runtime-adopted':
             return {'phase': 'runtime-verified'}
         if secondary == 'runtime-restored':

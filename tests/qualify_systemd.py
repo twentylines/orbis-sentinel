@@ -128,13 +128,25 @@ def main():
         nonlocal number
         number += 1
         log = work / ('command-' + str(number) + '.log')
-        with log.open('wb') as output:
-            result = subprocess.run([str(item) for item in command], cwd=cwd, env=environment,
-                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
-        if result.returncode:
-            lines = log.read_text(errors='replace').splitlines()
+
+        def print_tail():
+            with log.open('rb') as output:
+                limit = 32 * 1024
+                output.seek(max(0, os.fstat(output.fileno()).st_size - limit))
+                lines = output.read(limit).decode('utf-8', errors='replace').splitlines()
             tail = 96 if args.native_renewal else 16
             print('\n'.join(line[:320] for line in lines[-tail:]), file=sys.stderr)
+
+        try:
+            with log.open('wb') as output:
+                result = subprocess.run([str(item) for item in command], cwd=cwd, env=environment,
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if Path(command[0]).name == 'debootstrap':
+                print_tail()
+            raise
+        if result.returncode:
+            print_tail()
             raise RuntimeError('Native qualification command failed: ' + str(number))
         return log.read_text() if capture else ''
 
@@ -149,8 +161,8 @@ def main():
     components = 'systemd-sysv,python3,ca-certificates' + (',openssl' if args.native_renewal else '')
     run([tools / 'extracted/usr/sbin/debootstrap', '--arch=amd64', '--variant=minbase',
          '--include=' + components,
-         '--keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg',
-         'noble', rootfs, 'https://archive.ubuntu.com/ubuntu'], timeout=600)
+         '--keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg', '--force-check-gpg',
+         'noble', rootfs, 'https://azure.archive.ubuntu.com/ubuntu'], timeout=600)
     inside = rootfs / str(BASE).lstrip('/')
     (inside / 'source/packaging').mkdir(parents=True, mode=0o755)
     (inside / 'tmp').mkdir(mode=0o700)
