@@ -78,9 +78,8 @@ def cli(record, workspace):
 
 
 def secondary_broker_capacity(directory, record):
-    """Use the installed package reader at the broker's rendered kernel limit."""
+    """Verify the retained package at low and rendered broker descriptor limits."""
     program = '''from contextlib import closing
-import errno
 import json
 from pathlib import Path
 import resource
@@ -112,28 +111,36 @@ if action == 'prepare':
     print(json.dumps({'limit': int(limits[0]), 'expectedFiles': len(installed['files'])}))
 else:
     assert action == 'verify'
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
     with closing(publisher._Pins()) as pins:
-        try:
-            evidence = retained._retained_runtime(pins, binding, require_launcher=True)
-        except OSError as error:
-            assert error.errno == errno.EMFILE
-            verified = False
-        else:
-            assert evidence['installation'] == installed
-            verified = True
-        print(json.dumps({'soft': soft, 'hard': hard, 'verified': verified, 'pins': len(pins.files)}))
+        evidence = retained._retained_runtime(pins, binding, require_launcher=True)
+        assert evidence['installation'] == installed
+        pinned_files = len(pins.files)
+    if limit == 64:
+        name = 'src/orbis_sentinel/runtime.py'
+        member = installed['files'][name]
+        wrong_digest = '0' * 64 if member['sha256'] != '0' * 64 else '1' * 64
+        claim = {**installed, 'files': {**installed['files'], name: {**member, 'sha256': wrong_digest}}}
+        with closing(publisher._Pins()) as pins:
+            try:
+                publisher._runtime_payload(pins, claim)
+            except publisher.SourcePublicationError:
+                pass
+            else:
+                raise AssertionError('The runtime reader accepted a changed file digest')
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    assert (soft, hard) == limits == (limit, limit)
+    print(json.dumps({'soft': soft, 'hard': hard, 'verified': True, 'pins': pinned_files}))
 '''
     environment = {'PATH': os.defpath, 'TMPDIR': str(BASE / 'tmp'), 'PYTHONDONTWRITEBYTECODE': '1'}
     python = [sys.executable, '-I', '-B', '-c', program, str(directory)]
     assert request('status')['components']['sentinel']['installedVersion'] == record['version']
     planned = json.loads(subprocess.check_output([*python, 'prepare'], env=environment, timeout=15))
-    for limit, expected in ((64, False), (planned['limit'], True)):
+    for limit in (64, planned['limit']):
         result = subprocess.check_output([*python, 'verify', str(limit)], env=environment, timeout=40)
         observed = json.loads(result)
-        assert (observed['soft'], observed['hard'], observed['verified']) == (limit, limit, expected), observed
-        if expected:
-            assert observed['pins'] >= planned['expectedFiles'] > 64
+        assert (observed['soft'], observed['hard'], observed['verified']) == (limit, limit, True), observed
+        assert observed['pins'] >= planned['expectedFiles'] > 64
 
 
 def secondary_accept_yes_socket(systemd, directory):
