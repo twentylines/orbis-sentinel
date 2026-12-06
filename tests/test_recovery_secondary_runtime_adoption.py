@@ -74,9 +74,10 @@ class RuntimeAdoptionTests(unittest.TestCase):
         return adoption.review_installed_runtime(self.previous, self.candidate, self.selection, self.launch,
                                                  self.review, self.scope, lambda: True)
 
-    def apply(self, verify=None):
+    def apply(self, verify=None, **callbacks):
         return adoption.adopt_secondary_runtime(self.previous, self.candidate, self.selection, self.launch, self.review,
-            self.scope, lambda: True, self.observe if verify is None else verify, system=self.fixture.manager)
+            self.scope, lambda: True, self.observe if verify is None else verify, system=self.fixture.manager,
+            **callbacks)
 
     def test_selected_capabilities_and_launcher_only_adoption_reopen_same_pair(self):
         record, mutable, stable = self.plan()
@@ -121,6 +122,30 @@ class RuntimeAdoptionTests(unittest.TestCase):
         self.assertEqual(self.launchers, [self.previous['launcher'], self.candidate['launcher'], self.previous['launcher']])
         self.assertEqual({path: path.read_bytes() for path in expected}, expected)
         self.assertEqual(self.active.lstat().st_ino, self.inode)
+
+    def test_failed_retained_https_requires_authority_before_switch_and_trusted_candidate_after(self):
+        _, mutable, _ = self.plan()
+        prior = {path: before for path, _, before, _ in mutable}
+        with self.assertRaises(ValueError):
+            self.apply(verify_before=lambda: False)
+        self.assertEqual({path: path.read_bytes() for path in prior}, prior)
+
+        def old_https_failed():
+            self.assertEqual({path: path.read_bytes() for path in prior}, prior)
+            raise ConnectionRefusedError()
+
+        def candidate_failed():
+            self.assertTrue(self.observe())
+            self.assertEqual(self.launchers[-1], self.candidate['launcher'])
+            raise ConnectionRefusedError()
+
+        with self.assertRaises(ConnectionRefusedError):
+            self.apply(old_https_failed, verify_before=self.observe, verify_after=candidate_failed)
+        self.assertEqual({path: path.read_bytes() for path in prior}, prior)
+        self.assertEqual(self.active.lstat().st_ino, self.inode)
+        self.assertEqual(self.apply(old_https_failed, verify_before=self.observe, verify_after=self.observe),
+                         'runtime-adopted')
+        self.assertEqual(self.launchers[-1], self.candidate['launcher'])
 
     def test_interrupted_exact_switch_replays_without_changing_admission(self):
         _, mutable, _ = self.plan()

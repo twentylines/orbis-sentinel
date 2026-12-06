@@ -170,28 +170,39 @@ class _Pins:
             fail()
         return fd
 
-    def file(self, path, maximum, mode):
+    @staticmethod
+    def _read_file(fd, maximum, mode):
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != sessions._OWNER_UID or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != mode or not 0 <= info.st_size <= maximum):
+            fail()
+        parts = bytearray()
+        while len(parts) <= maximum:
+            chunk = os.read(fd, min(65536, maximum + 1 - len(parts)))
+            if not chunk:
+                break
+            parts.extend(chunk)
+        identity, mounted = seal(info), mount_id(fd)
+        if len(parts) != info.st_size or seal(os.fstat(fd)) != identity:
+            fail()
+        return identity, mounted, bytes(parts)
+
+    def file(self, path, maximum, mode, *, retain_fd=True):
+        """Pin a file, optionally reopening and checking its exact bytes on each verification."""
         parent = self.directory(path.parent)
-        if path not in self.files:
+        prior = self.files.get(path)
+        if prior is None or (retain_fd and prior[0] is None):
             fd = os.open(path.name, _FILE, dir_fd=parent)
+            retained = False
             try:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != sessions._OWNER_UID or info.st_nlink != 1
-                        or stat.S_IMODE(info.st_mode) != mode or not 0 <= info.st_size <= maximum):
+                snapshot = self._read_file(fd, maximum, mode)
+                if prior is not None and snapshot != prior[1:]:
                     fail()
-                parts = bytearray()
-                while len(parts) <= maximum:
-                    chunk = os.read(fd, min(65536, maximum + 1 - len(parts)))
-                    if not chunk:
-                        break
-                    parts.extend(chunk)
-                identity, mounted = seal(info), mount_id(fd)
-                if len(parts) != info.st_size or seal(os.fstat(fd)) != identity:
-                    fail()
-                self.files[path] = (fd, identity, mounted, bytes(parts))
-            except BaseException:
-                os.close(fd)
-                raise
+                self.files[path] = (fd if retain_fd else None, *snapshot)
+                retained = retain_fd
+            finally:
+                if not retained:
+                    os.close(fd)
         _, identity, _, body = self.files[path]
         if len(body) > maximum or stat.S_IMODE(identity[4]) != mode:
             fail()
@@ -219,11 +230,14 @@ class _Pins:
                     fail()
             finally:
                 os.close(fresh)
-        for path, (fd, identity, mounted, _) in self.files.items():
+        for path, (fd, identity, mounted, body) in self.files.items():
             parent = self.directories[path.parent][0]
             fresh = os.open(path.name, _FILE, dir_fd=parent)
             try:
-                if any(seal(os.fstat(probe)) != identity or mount_id(probe) != mounted for probe in (fd, fresh)):
+                if fd is None:
+                    if self._read_file(fresh, len(body), stat.S_IMODE(identity[4])) != (identity, mounted, body):
+                        fail()
+                elif any(seal(os.fstat(probe)) != identity or mount_id(probe) != mounted for probe in (fd, fresh)):
                     fail()
             finally:
                 os.close(fresh)
@@ -234,7 +248,8 @@ class _Pins:
         if not self.closed:
             self.closed = True
             for fd, _, _, _ in reversed(tuple(self.files.values())):
-                os.close(fd)
+                if fd is not None:
+                    os.close(fd)
             for fd, _, _, _ in reversed(tuple(self.directories.values())):
                 os.close(fd)
 
@@ -275,7 +290,7 @@ def _runtime_payload(pins, installation):
         if total > 64 * MAX_FILE:
             fail()
         path = base / name
-        body = pins.file(path, size, 0o755 if name.startswith('bin/') else 0o644)
+        body = pins.file(path, size, 0o755 if name.startswith('bin/') else 0o644, retain_fd=False)
         if len(body) != size or sha(body) != record['sha256']:
             fail()
         while path != base:
@@ -284,7 +299,7 @@ def _runtime_payload(pins, installation):
     for path, expected in children.items():
         if pins.children(path, 0o755) != expected:
             fail()
-    release = _json(pins.file(base / 'release.json', _SENTINEL_MANIFEST_BYTES, 0o644))
+    release = _json(pins.file(base / 'release.json', _SENTINEL_MANIFEST_BYTES, 0o644, retain_fd=False))
     _exact(release, ('format', 'component', 'version', 'python', 'files'))
     if (type(release['format']) is not int or release['format'] != 1 or release['component'] != 'orbis-sentinel'
             or release['version'] != version or release['python'] != '>=3.10'

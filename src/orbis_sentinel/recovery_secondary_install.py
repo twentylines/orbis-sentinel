@@ -1,6 +1,6 @@
 """Install only the fixed, separately approved secondary recovery service files."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 from . import host_source_publication as publisher, recovery_https_install as retained
 from . import recovery_secondary_broker as broker, recovery_secondary_relay as relay
+from . import recovery_secondary_units as edge_units
 from . import recovery_sessions
 from . import recovery_tailscale_units as relay_units
 from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fail
@@ -37,6 +38,11 @@ BOOT_COMMAND = '--resume-secondary-tailscale-recovery'
 UNIT_SEARCH_PATH = re.compile(r'/[A-Za-z0-9_./-]+')
 LOCAL_HTTPS_SERVICE = 'orbis-sentinel-recovery-https.service'
 BOOT_LOCAL_OWNER = '# Secondary recovery starts the reviewed local HTTPS service before observing it.'
+SERVICE_FAILED = ('failed', 'failed', 'exit-code')
+SOCKET_LIMITED = ('failed', 'failed', 'service-start-limit-hit')
+UNIT_INACTIVE = ('inactive', 'dead', 'success')
+SOCKET_ACTIVE = {('active', 'listening', 'success'), ('active', 'running', 'success')}
+SERVICE_AVAILABLE = {UNIT_INACTIVE, ('active', 'running', 'success'), ('activating', 'start', 'success')}
 
 
 def _native_plan(package, selected, launch, review, *, host_scope=None):
@@ -104,12 +110,100 @@ class SecondaryNativeSystem:
                                                 'NeedDaemonReload'))
 
     @staticmethod
+    def show(unit, fields):
+        return retained.EdgeSystem._show(unit, fields)
+
+    @staticmethod
+    def reset_secondary_https_start_limit():
+        edge = namespace(NAME)
+        retained._command(retained.SYSTEMCTL, 'reset-failed', edge.service, edge.socket)
+
+    @staticmethod
     def start(unit):
         retained._command(retained.SYSTEMCTL, 'start', unit)
 
     @staticmethod
     def stop(unit):
         retained._command(retained.SYSTEMCTL, 'stop', unit)
+
+
+@contextmanager
+def _hold_secondary_https_units(plan, verify, system):
+    """Hold the exact selected unit files and require stable native manager state."""
+    publisher._root()
+    edge = namespace(NAME)
+    service, listener = retained.UNIT_ROOT / edge.service, retained.UNIT_ROOT / edge.socket
+    drop_in = listener.with_name(listener.name + '.d') / edge_units.DROP_IN
+    files = plan['files']
+    if (plan.get('schema') != edge_units.SCHEMA or set(files) != {str(path) for path in (service, listener, drop_in)}
+            or not callable(verify)):
+        fail()
+    units = {'units': (edge.service, edge.socket), 'files': files}
+    identity_fields = ('Id', 'LoadState', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload')
+    state_fields = ('ActiveState', 'SubState', 'Result')
+    with closing(publisher._Pins()) as pins:
+        for name, item in files.items():
+            expected = item['body'].encode('ascii')
+            if (item['mode'] != 0o644 or item['sha256'] != digest(expected)
+                    or retained._read_fixed(pins, Path(name), 0o644) != expected):
+                fail()
+
+        def read(path, override):
+            observed = system.show(path.name, (*identity_fields, *state_fields))
+            if tuple(observed[key] for key in identity_fields) != (
+                    path.name, 'loaded', str(path), override, 'no'):
+                fail()
+            return tuple(observed[key] for key in state_fields)
+
+        def observe():
+            system.locate_units(units)
+            before = read(service, ''), read(listener, str(drop_in))
+            if verify() is not True:
+                fail()
+            pins.verify()
+            if before != (read(service, ''), read(listener, str(drop_in))):
+                fail()
+            return before
+
+        yield observe
+
+
+def secondary_https_start_limit_hit(plan, verify, *, system=None):
+    """Identify only the reviewed service exit and its socket start-limit refusal."""
+    system = SecondaryNativeSystem() if system is None else system
+    with _hold_secondary_https_units(plan, verify, system) as observe:
+        return observe() == (SERVICE_FAILED, SOCKET_LIMITED)
+
+
+def reopen_secondary_https_socket(plan, verify, *, system=None):
+    """Reopen the selected HTTPS socket after the writer authenticates repair authority."""
+    system = SecondaryNativeSystem() if system is None else system
+    with _hold_secondary_https_units(plan, verify, system) as observe:
+        service, listener = observe()
+        if listener in SOCKET_ACTIVE and service in SERVICE_AVAILABLE:
+            return False
+        if listener not in (SOCKET_LIMITED, UNIT_INACTIVE) or service not in (SERVICE_FAILED, UNIT_INACTIVE):
+            fail()
+        if (service, listener) != (UNIT_INACTIVE, UNIT_INACTIVE):
+            system.reset_secondary_https_start_limit()
+            if observe() != (UNIT_INACTIVE, UNIT_INACTIVE):
+                fail()
+        system.start(namespace(NAME).socket)
+        service, listener = observe()
+        if service not in SERVICE_AVAILABLE or listener not in SOCKET_ACTIVE:
+            fail()
+        return True
+
+
+def stop_reopened_secondary_https_socket(plan, verify, *, system):
+    """Close only the exact socket temporarily opened by an unsuccessful repair."""
+    with _hold_secondary_https_units(plan, verify, system) as observe:
+        _, listener = observe()
+        if listener in SOCKET_ACTIVE:
+            system.stop(namespace(NAME).socket)
+            _, listener = observe()
+        if listener not in (SOCKET_LIMITED, UNIT_INACTIVE):
+            fail()
 
 
 def install_secondary_native(package, verify_package, *, system=None, resume=False, host_scope=None):

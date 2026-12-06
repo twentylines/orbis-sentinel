@@ -6,6 +6,8 @@ import gzip
 import io
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
@@ -188,6 +190,102 @@ class PublicationTests(unittest.TestCase):
         write(self.state / f'admission-{ACTIVATION}.json', {**activation, 'phase': 'prepared'})
         (self.root / 'current').symlink_to('releases/0.8.5')
         return package, current
+
+    def test_nested_full_runtime_manifests_fit_stock_descriptor_limit(self):
+        installation = publication._json(self.activation)['candidate']
+        manifest = publication._json((self.package / 'release.json').read_bytes())
+        self.directory(self.package / 'packaging', 0o755)
+        for index in range(129 - len(manifest['files'])):
+            name = f'packaging/group-{index % 4}/signed-member-{index}.txt'
+            path = self.package / name
+            self.directory(path.parent, 0o755)
+            body = write(path, f'reviewed member {index}\n'.encode(), 0o644)
+            manifest['files'][name] = installation['files'][name] = record(body)
+        installation['files']['release.json'] = record(write(self.package / 'release.json', manifest, 0o644))
+        receipt = self.base / 'lease-fixture.json'
+        write(receipt, installation)
+        code = '''
+from contextlib import ExitStack, closing
+import json
+import os
+from pathlib import Path
+import resource
+import sys
+
+source, root, receipt = sys.argv[1:]
+sys.path.insert(0, source)
+from orbis_sentinel import host_source_publication as publication, recovery_sessions as sessions
+
+publication.ROOT = Path(root)
+sessions._OWNER_UID = os.getuid()
+installation = json.loads(Path(receipt).read_bytes())
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+limit = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)
+resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+with ExitStack() as stack:
+    leases = [stack.enter_context(closing(publication._Pins())) for _ in range(9)]
+    for lease in leases:
+        publication._runtime_payload(lease, installation)
+    for lease in leases:
+        lease.verify()
+        assert len(lease.files) == 130 and all(pinned[0] is None for pinned in lease.files.values())
+assert resource.getrlimit(resource.RLIMIT_NOFILE) == (limit, hard)
+'''
+        source = str(Path(publication.__file__).resolve().parents[1])
+        child = subprocess.run([sys.executable, '-I', '-B', '-c', code, source, str(self.root), str(receipt)],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(child.returncode, 0, child.stderr)
+
+    def test_runtime_revalidation_reads_identical_bytes_and_refuses_symlink_replacement(self):
+        installation = publication._json(self.activation)['candidate']
+        leaf = self.package / 'src/orbis_sentinel/runtime.py'
+        original = leaf.read_bytes()
+        actual_seal = publication.seal
+        # Assert byte comparison independently of ordinary write timestamps.
+        with (mock.patch.object(publication, 'seal', side_effect=lambda info: actual_seal(info)[:-2]),
+              closing(publication._Pins()) as pins):
+            publication._runtime_payload(pins, installation)
+            pins.verify()
+            leaf.write_bytes(b'x' * len(original))
+            with self.assertRaises(publication.SourcePublicationError):
+                pins.verify()
+            leaf.write_bytes(original)
+            alternate = self.base / 'alternate-runtime'
+            leaf.rename(alternate)
+            leaf.symlink_to(alternate)
+            with self.assertRaises(REFUSAL):
+                pins.verify()
+
+    def test_snapshot_can_promote_without_changing_default_descriptor_behavior(self):
+        leaf = self.package / 'src/orbis_sentinel/runtime.py'
+        original = leaf.read_bytes()
+        with closing(publication._Pins()) as pins:
+            self.assertEqual(pins.file(leaf, len(original), 0o644, retain_fd=False), original)
+            self.assertIsNone(pins.files[leaf][0])
+            self.assertEqual(pins.file(leaf, len(original), 0o644), original)
+            descriptor = pins.files[leaf][0]
+            self.assertEqual(os.pread(descriptor, len(original), 0), original)
+            pins.file(leaf, len(original), 0o644, retain_fd=False)
+            self.assertEqual(pins.files[leaf][0], descriptor)
+            pins.verify()
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)
+
+    def test_failed_snapshot_read_closes_its_file_descriptor(self):
+        leaf = self.package / 'src/orbis_sentinel/runtime.py'
+        descriptors = []
+
+        def unreadable(fd, *_):
+            descriptors.append(fd)
+            raise OSError('unreadable snapshot')
+
+        with (closing(publication._Pins()) as pins,
+              mock.patch.object(publication._Pins, '_read_file', side_effect=unreadable)):
+            with self.assertRaisesRegex(OSError, 'unreadable snapshot'):
+                pins.file(leaf, 1024, 0o644, retain_fd=False)
+            self.assertNotIn(leaf, pins.files)
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
 
     def open(self, request, timeout):
         locator = request.full_url

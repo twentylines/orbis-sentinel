@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
+import ssl
 import subprocess
 
 from . import host_source_publication as publisher, recovery_https_install as retained, recovery_secondary_admission as admission
@@ -12,6 +13,7 @@ from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fa
 from .credential_floor import _version_order
 from .recovery_secondary_https_namespace import NAME, hold_staged_secondary_https, namespace
 from .recovery_secondary_native_actuator import remove_reviewed_stage
+from .recovery_secondary_policy import _hold_policy
 from .recovery_secondary_promotion import _hold_promotion_store, _link
 from .recovery_tailscale_units import LAUNCHER
 from .recovery_worker_provision import _subdirectory
@@ -173,7 +175,7 @@ def hold_adopted_runtime(local, previous, selection, launch_bytes):
 
 
 def adopt_secondary_runtime(previous, candidate, selection, launch, review, host_scope, verify_source,
-                            verify_ordinary, *, system=None):
+                            verify_ordinary, *, system=None, verify_before=None, verify_after=None):
     """Apply and verify only the compatible launcher transition, or restore its exact predecessor."""
     publisher._root()
     if not callable(verify_ordinary):
@@ -189,11 +191,12 @@ def adopt_secondary_runtime(previous, candidate, selection, launch, review, host
                 fail()
 
         return _apply_adoption(previous, candidate, selection, launch, review, host_scope,
-                               verify_selected, verify_ordinary, system=system)
+                               verify_selected, verify_ordinary, system=system,
+                               verify_before=verify_before or verify_ordinary, verify_after=verify_after or verify_ordinary)
 
 
 def _apply_adoption(previous, candidate, selection, launch, review, host_scope, verify_source,
-                    verify_ordinary, *, system):
+                    verify_ordinary, *, system, verify_before, verify_after):
     record, mutable, stable = review_installed_runtime(previous, candidate, selection, launch, review,
                                                        host_scope, verify_source)
     system = native.SecondaryNativeSystem() if system is None else system
@@ -282,7 +285,7 @@ def _apply_adoption(previous, candidate, selection, launch, review, host_scope, 
                 if (state['LoadState'] != 'loaded' or state['FragmentPath'] != str(retained.UNIT_ROOT / name)
                         or state['DropInPaths']):
                     fail()
-                if state['ActiveState'] != 'inactive':
+                if state['ActiveState'] != 'inactive' and not (name == ns.service and state['ActiveState'] == 'failed'):
                     permit()
                     system.stop(name)
                     if system.state(name)['ActiveState'] != 'inactive':
@@ -307,11 +310,11 @@ def _apply_adoption(previous, candidate, selection, launch, review, host_scope, 
                 fail()
 
     marker = ns.state / 'native-install' / ADOPTION
-    if not os.path.lexists(marker) and verify_ordinary() is not True:
+    if not os.path.lexists(marker) and verify_before() is not True:
         fail()
     try:
         change(adopting=True)
-        if verify_ordinary() is not True:
+        if verify_after() is not True:
             fail()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         if expected_active is None or not os.path.lexists(marker):
@@ -331,8 +334,41 @@ def adopt_installed_secondary_runtime(local):
         verify_launch()
     binding = selection['packageBinding']
     predecessor = retained.LocalRecoveryPredecessor(**review['localPredecessor'])
+    system = native.SecondaryNativeSystem()
 
-    def verify_ordinary():
+    @contextmanager
+    def hold_repair_authority():
+        from .recovery_listener_install import _observe_root_listener
+
+        with (startup.hold_configured_secondary_package(require_launcher=False) as (_, package, verify_package),
+              startup._held_startup_selection() as (observed, current, approved, review_bytes, verify_selection),
+              local._held_local_predecessor(probe=True) as (owner, plan, intent)):
+            if observed['operationId'] != selection['operationId'] or current != launch or approved != review:
+                fail()
+            startup._require_local_owner(predecessor, lambda: owner)
+            worker, _ = _observe_root_listener(plan, intent, local.system)
+            if worker['executableIdentity'] == intent['recovery']['process']['executableIdentity']:
+                fail()
+
+            def verify():
+                verify_package()
+                verify_selection()
+                if _observe_root_listener(plan, intent, local.system)[0] != worker:
+                    fail()
+                return True
+
+            with (hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'], predecessor,
+                      lambda: predecessor, verify_public=True, selected=True) as staged,
+                  _hold_policy(relay.INPUTS, staged, launch['publicStageSha256'], verify,
+                               verify, review=(review_bytes, launch['backendPairSha256'])) as confirm):
+                policy = confirm()
+                remote = review['remoteObservation']
+                if (policy.configuration_sha256, policy.node_sha256, policy.policy_sha256) != (
+                        review['policyConfigurationSha256'], remote['nodeSha256'], remote['policySha256']):
+                    fail()
+                yield startup._plan(package, launch, observed, review['tailscaleProfile']), verify
+
+    def verify_ordinary(*, report_unreachable=False):
         with (startup.hold_configured_secondary_package(require_launcher=False) as (runtime, package, verify_package),
               startup._held_startup_selection() as (observed, current, policy, _, verify),
               hold_staged_secondary_https(NAME, launch['publicGeneration'], launch['publicStageSha256'], predecessor,
@@ -341,7 +377,12 @@ def adopt_installed_secondary_runtime(local):
             if observed['operationId'] != selection['operationId'] or current != launch or policy != review:
                 fail()
             startup._require_local_owner(predecessor, runtime.inspect_local_predecessor)
-            native._signed_out_secondary(staged, review['tailscaleProfile'])
+            try:
+                native._signed_out_secondary(staged, review['tailscaleProfile'])
+            except (ConnectionRefusedError, ConnectionResetError, ssl.SSLEOFError):
+                if report_unreachable:
+                    return False
+                raise
             verify()
             with startup._hold_secondary_startup(package=package, verify_package=verify_package,
                     inspect_primary=runtime.inspect_local_startup_owner, policy_inputs=relay.INPUTS) as (
@@ -353,6 +394,39 @@ def adopt_installed_secondary_runtime(local):
                     fail()
             return True
 
+    def verify_before():
+        def verify():
+            verify_previous()
+            verify_candidate()
+            return True
+
+        plan = startup._plan(previous, launch, selection, review['tailscaleProfile'])
+        if not native.secondary_https_start_limit_hit(plan, verify, system=system):
+            return verify_ordinary()
+        with hold_repair_authority() as (installed, check):
+            if installed != plan or not native.secondary_https_start_limit_hit(installed, check, system=system):
+                fail()
+        return True
+
+    def verify_after():
+        if verify_ordinary(report_unreachable=True):
+            return True
+        with hold_repair_authority() as (plan, verify):
+            if plan['package']['launcher'] != candidate['launcher']:
+                fail()
+            opened = native.reopen_secondary_https_socket(plan, verify, system=system)
+        try:
+            return verify_ordinary()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            if opened:
+                def verify_selected():
+                    verify_previous()
+                    verify_candidate()
+                    return True
+
+                native.stop_reopened_secondary_https_socket(plan, verify_selected, system=system)
+            raise
+
     with (local._package(recovery_binding=binding) as (previous, verify_previous),
           local._package() as (candidate, verify_candidate)):
         if candidate['binding'] == binding or CAPABILITIES <= previous['producer']['installation']['files'].keys():
@@ -362,7 +436,7 @@ def adopt_installed_secondary_runtime(local):
         with hold_adopted_runtime(local, previous, selection, encoded(launch)) as (effective, verify_effective):
             if effective['launcher'] != previous['launcher']:
                 verify_effective()
-                if not verify_ordinary():
+                if not verify_after():
                     fail()
                 return 'runtime-current'
 
@@ -372,4 +446,5 @@ def adopt_installed_secondary_runtime(local):
 
         scope = startup.reviewed_host_scope(previous, review, local.inspect_local_startup_scope)
         return adopt_secondary_runtime(previous, candidate, selection, launch, review, scope,
-                                       verify_source, verify_ordinary)
+                                       verify_source, verify_ordinary, system=system,
+                                       verify_before=verify_before, verify_after=verify_after)
