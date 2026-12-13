@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 
+from .writer_journal import directory_entries
 from . import recovery_secondary_health_entry as entry
 from .bootstrap_source import fail, mount_id, seal
 from .recovery_secondary_pre_cas_broker import _process_matches
@@ -105,7 +106,7 @@ def hold_health_listener():
 
         def retire():
             check_directory()
-            names = os.listdir(directory)
+            names = directory_entries(directory)
             if names == [entry.AUTHORITY_NAME]:
                 check_node()
                 os.unlink(entry.AUTHORITY_NAME, dir_fd=directory)
@@ -151,7 +152,7 @@ def hold_health_listener():
                 entry._root_node(folder, stat.S_IFDIR, 0o750, os.getxattr(directory, entry._ACL_XATTR), gid, 0o7, 0o5)
                 acl = os.getxattr(endpoint, entry._ACL_XATTR, follow_symlinks=False)
                 entry._root_node(socket_node, stat.S_IFSOCK, 0o660, acl, gid, 0o6, 0o6)
-                if (os.listdir(directory) != [entry.AUTHORITY_NAME] or seal(check_directory()) != seal(folder)
+                if (directory_entries(directory) != [entry.AUTHORITY_NAME] or seal(check_directory()) != seal(folder)
                         or seal(check_node()) != seal(socket_node)):
                     fail()
                 return seal(folder), seal(socket_node), mount_id(directory)

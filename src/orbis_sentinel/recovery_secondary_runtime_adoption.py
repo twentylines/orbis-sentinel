@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from .writer_journal import directory_entries
 from . import host_source_publication as publisher, recovery_https_install as retained, recovery_secondary_admission as admission
 from . import recovery_secondary_broker as broker, recovery_secondary_install as native, recovery_secondary_startup as startup
 from . import recovery_secondary_relay as relay
@@ -227,7 +228,7 @@ def _apply_adoption(previous, candidate, selection, launch, review, host_scope, 
             def permit():
                 verify_store()
                 if (_link(store, 'active') != active or verify_source() is False
-                        or set(os.listdir(published.fd)) != admission.PUBLIC_FILES):
+                        or set(directory_entries(published.fd)) != admission.PUBLIC_FILES):
                     fail()
                 for item in (approved_review, approval, terminal, approved_launch):
                     item.verify()

@@ -8,6 +8,7 @@ import os
 import re
 import stat
 
+from .writer_journal import directory_entries
 from . import recovery_sessions as sessions
 
 _MAX_BYTES = 65536
@@ -90,7 +91,7 @@ class RecoveryProfiles:
         return self._fd
 
     def _contents(self, directory, digest, *, durable=False):
-        if set(os.listdir(directory)) != {'identity.json'}:
+        if set(directory_entries(directory)) != {'identity.json'}:
             _fail()
         fd = os.open('identity.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
         try:
@@ -166,7 +167,7 @@ class RecoveryProfiles:
         with self._operation():
             try:
                 base = self._directory(create=True)
-                names = os.listdir(base)
+                names = directory_entries(base)
                 if any(not _DIGEST.fullmatch(name) for name in names):
                     _fail()
                 if digest not in names:

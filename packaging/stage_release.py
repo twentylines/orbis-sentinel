@@ -473,6 +473,8 @@ def _verify_tree(root: int, expected, *, root_mode=0o700):
                 finally:
                     os.close(descriptor)
 
+    # Refresh the directory cursor after extraction before checking the exact inventory.
+    os.lseek(root, 0, os.SEEK_SET)
     visit(root)
     parents = {parent.as_posix() for name in expected for parent in PurePosixPath(name).parents if parent != PurePosixPath(".")}
     if observed != expected or directories != parents:

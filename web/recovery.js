@@ -31,7 +31,7 @@ const bytesText = (bytes) => {
 export function progressView(value) {
   const unavailable = { phase: 'Unavailable', detail: 'Update progress is unavailable. Retrying automatically.', ongoing: false, attention: false, percent: null, record: null };
   if (value?.schema !== 'orbis-sentinel.progress.v1' || typeof value.available !== 'boolean') throw new Error('Invalid update progress');
-  if (!value.available) return unavailable;
+  if (!value.available || value.sourceState !== 'ready' || !Number.isSafeInteger(value.ageMs) || value.ageMs < 0 || value.ageMs > 5000) return unavailable;
   const job = value.progress?.job;
   if (value.progress?.version !== 1 || job === undefined) throw new Error('Invalid update progress');
   if (job === null) return { ...unavailable, phase: 'No update in progress', detail: 'No Orbis update operation is reported.', record: null };
@@ -60,7 +60,11 @@ export function progressView(value) {
       if (d.totalBytes > 0) percent = d.currentBytes / d.totalBytes * 100;
     } else detail = d.alreadyCached ? 'The required image is already cached. Preparing the next phase.' : 'Image download complete. Preparing the next phase.';
   }
-  return { phase, detail, ongoing, attention: ['failed', 'interrupted'].includes(job.state), percent, record: { target: job.targetTag.slice(1), id: job.id } };
+  const step = !ongoing || job.state === 'recovering' || job.phase === 'recovering' ? null
+    : job.state === 'queued' ? 0 : job.phase === 'verifying' ? 3
+    : ['starting', 'restarting'].includes(job.phase) ? 2
+    : ['installing', 'updating-host', 'updating-sentinel'].includes(job.phase) ? 1 : 0;
+  return { phase, step, preparing: job.state === 'queued' || job.phase === 'preparing', detail, ongoing, attention: ['failed', 'interrupted'].includes(job.state), percent, record: { target: job.targetTag.slice(1), id: job.id } };
 }
 
 const handoffSchema = 'orbis-sentinel.handoff-status.v1';
@@ -262,9 +266,17 @@ export async function start() {
     element('update-record').hidden = !view.record;
     text('update-target', view.record?.target || '');
     text('update-operation', view.record?.id || '');
+    const steps = element('update-steps');
+    steps.hidden = view.step == null;
+    if (steps.firstElementChild) steps.firstElementChild.textContent = view.preparing ? 'Prepare' : 'Download';
+    for (const [index, item] of Array.from(steps.children || []).entries()) {
+      item.dataset.state = index < view.step ? 'done' : index === view.step ? 'current' : 'next';
+      if (index === view.step) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    }
     const bar = element('update-bar');
     bar.hidden = !view.ongoing && view.percent === null;
-    bar.setAttribute('aria-valuetext', view.phase);
+    bar.setAttribute('aria-valuetext', view.percent === null ? view.phase : view.phase + ' ' + Math.floor(view.percent) + '%');
     if (view.percent === null) bar.removeAttribute('value');
     else bar.setAttribute('value', String(view.percent));
   };
@@ -602,17 +614,6 @@ export async function start() {
     } catch (error) {
       notice(error.message, true);
     } finally { setBusy(false); }
-  });
-  const appearance = element('appearance');
-  const applyAppearance = (value) => {
-    appearance.value = ['light', 'dark'].includes(value) ? value : 'system';
-    if (appearance.value === 'system') delete document.documentElement.dataset.theme;
-    else document.documentElement.dataset.theme = appearance.value;
-  };
-  try { applyAppearance(localStorage.getItem('orbis-sentinel.appearance')); } catch { applyAppearance('system'); }
-  appearance.addEventListener('change', () => {
-    applyAppearance(appearance.value);
-    try { localStorage.setItem('orbis-sentinel.appearance', appearance.value); } catch {}
   });
   const activity = () => {
     if (!authenticated || busy || Date.now() - lastActivity < 60000) return;

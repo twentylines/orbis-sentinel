@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import fcntl
 import os
 
+from .writer_journal import directory_entries
 from . import host_source_publication as publisher, recovery_backend_tls as tls
 from . import recovery_https_install as retained, recovery_secondary_credentials as credentials
 from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fail, hash_value
@@ -123,12 +124,12 @@ def _retain_bundle(staged, files, fields, check):
         fcntl.flock(bundles.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with _subdirectory(bundles, envelope_sha256, create=True) as directory:
             names = set(files)
-            if set(os.listdir(directory.fd)) - names - {'.' + name + '.pending' for name in names}:
+            if set(directory_entries(directory.fd)) - names - {'.' + name + '.pending' for name in names}:
                 fail()
             for name, body in files.items():
                 check()
                 retained._exact_component(directory, name, body)
-            if set(os.listdir(directory.fd)) != set(credentials.CREDENTIALS):
+            if set(directory_entries(directory.fd)) != set(credentials.CREDENTIALS):
                 fail()
             directory.verify()
             bundles.verify()

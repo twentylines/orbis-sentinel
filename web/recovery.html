@@ -11,13 +11,6 @@
     <a class="skip" href="#content">Skip to recovery</a>
     <header class="topbar">
       <span class="product">Orbis Sentinel</span>
-      <label class="appearance">Appearance
-        <select id="appearance">
-          <option value="system">System</option>
-          <option value="light">Light</option>
-          <option value="dark">Dark</option>
-        </select>
-      </label>
     </header>
     <main id="content" tabindex="-1">
       <section class="panel" id="recovery-panel" aria-labelledby="page-title">
@@ -43,17 +36,19 @@
           <p id="notice" class="notice" role="status" aria-live="polite">Connecting to Sentinel…</p>
           <section id="recovery-setup" class="recovery-setup" aria-label="Recovery setup" hidden>
             <div id="enrollment-steps" hidden>
-              <h2 id="setup-title" tabindex="-1">Set up recovery access</h2>
-              <p>Ask an Orbis operator with root access to finish the protected recovery setup on this host.</p>
-              <ol>
-                <li>Complete the listener setup and stage the existing Orbis operator with the Sentinel bootstrap.</li>
-                <li>Prepare and save the emergency key with <code>--bootstrap prepare-key</code> and <code>--bootstrap save-key</code>.</li>
-                <li>Store the saved key somewhere you can reach while Orbis is offline. Run <code>--bootstrap acknowledge-key</code> and enter the key from that copy when prompted.</li>
-                <li>Complete the reviewed activation on the host, then check sign-in again here.</li>
-              </ol>
+              <h2 id="setup-title" tabindex="-1">Local recovery</h2>
+              <p>For an interrupted Orbis update, open the server console or connect over SSH. On hosts with the Sentinel console, run</p>
+              <code class="console-command">sudo /usr/bin/python3 -I -B /opt/orbis/host-service/orbis-host-service.py --sentinel</code>
+              <p>The console checks the update first. It asks before it restarts or restores Orbis.</p>
               <details>
-                <summary>Host bootstrap requirements</summary>
-                <p>Use the same protected <code>--bootstrap-operation</code>, <code>--review-sha256</code> and <code>--plan-sha256</code> from the host’s setup receipts. For <code>save-key</code>, use <code>--save-key-to</code> with an absolute file path in an existing root-only directory.</p>
+                <summary>Enable browser sign-in</summary>
+                <ol>
+                  <li>On the host, complete the listener review and stage the Orbis operator account.</li>
+                  <li>Run <code>--bootstrap prepare-key</code> and <code>--bootstrap save-key</code>. Use an absolute file path in a root-only directory with <code>--save-key-to</code>.</li>
+                  <li>Save a copy offline. Run <code>--bootstrap acknowledge-key</code> and enter the key from that copy.</li>
+                  <li>Finish the reviewed activation on the host. This page checks again automatically.</li>
+                </ol>
+                <p>Use the same <code>--bootstrap-operation</code>, <code>--review-sha256</code> and <code>--plan-sha256</code> from the setup receipts.</p>
               </details>
             </div>
             <p class="help">Sign-in appears automatically when recovery access is ready.</p>
@@ -84,7 +79,7 @@
             </fieldset>
           </form>
           <section id="overview" aria-label="Installation status" hidden>
-            <p class="description">Sentinel checks the installation automatically.</p>
+
             <div class="components">
               <section aria-labelledby="orbis-title">
                 <h2 id="orbis-title">Orbis</h2>
@@ -129,6 +124,9 @@
                 <span id="update-phase" class="operation-phase" role="status">Checking…</span>
                 <span id="update-spinner" class="operation-spinner" aria-hidden="true" hidden></span>
               </div>
+              <ol class="update-steps" id="update-steps" aria-label="Update stages" hidden>
+                <li>Download</li><li>Install</li><li>Restart</li><li>Verify</li>
+              </ol>
               <progress id="update-bar" max="100" aria-label="Orbis update progress" hidden></progress>
               <p id="update-detail" class="description">Checking update progress…</p>
               <dl id="update-record" hidden>

@@ -149,7 +149,7 @@ class EdgeEffectiveProfileTests(unittest.TestCase):
         with (mock.patch.object(install,'_read',return_value=encoded(self.attachment.value())),
               mock.patch.object(install,'_read_fixed',return_value=self.attachment.bytes()),
               mock.patch.object(install.publisher,'_Pins',return_value=fake_pins),
-              mock.patch.object(install.os,'listdir',return_value=[install.ATTACH_DROPIN]),
+              mock.patch.object(install,'directory_entries',return_value=[install.ATTACH_DROPIN]),
               mock.patch.object(install.os,'unlink') as unlink):
             with self.assertRaises(ValueError):
                 self.attachment.rollback(self.system,legacy,authorize)

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from .writer_journal import directory_entries
 from .recovery_sessions import _token
 
 _HASH = re.compile(r'[0-9a-f]{64}\Z')
@@ -204,7 +205,7 @@ class RecoveryWorker:
 
     def _read(self):
         directory = self._directory()
-        if 'pending.json' in os.listdir(directory):
+        if 'pending.json' in directory_entries(directory):
             _hold()
         try:
             fd = os.open('state.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)

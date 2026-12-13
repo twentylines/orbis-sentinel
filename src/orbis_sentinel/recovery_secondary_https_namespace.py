@@ -12,6 +12,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+from .writer_journal import directory_entries
 from . import host_source_publication as publisher, recovery_https_install as retained
 from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fail, hash_value
 from .recovery_backend_tls import _public_authority
@@ -140,7 +141,7 @@ def hold_staged_secondary_https(name, generation, stage_sha256, predecessor, ver
                 owner.verify()
             for pinned in (staged, profile_source, fact_source, chain, key):
                 pinned.verify()
-            if set(os.listdir(directory.fd)) != FILES:
+            if set(directory_entries(directory.fd)) != FILES:
                 fail()
 
         try:

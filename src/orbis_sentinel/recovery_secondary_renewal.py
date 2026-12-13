@@ -7,6 +7,7 @@ import os
 import time
 from urllib.parse import urlsplit
 
+from .writer_journal import directory_entries
 from . import host_source_publication as publisher, recovery_backend_tls as tls
 from . import recovery_https_install as retained, recovery_secondary_admission as admission
 from . import recovery_secondary_https_namespace as secondary, recovery_secondary_startup as startup
@@ -138,7 +139,7 @@ def _active(*, inspect_primary, inspect_package, hold_active_edge, hold_current_
             if (inspect_primary() != current or inspect_package() != package
                     or _policy(observe_policy(), review, transport) != policy_scope
                     or time.time() >= anchor['previousCertificateExpiry']
-                    or set(os.listdir(generation.fd)) != secondary.FILES):
+                    or set(directory_entries(generation.fd)) != secondary.FILES):
                 fail()
             for source in old.values():
                 source.verify()
@@ -200,7 +201,7 @@ def _candidate(anchor, historical, current, request, binding, package, backend_k
 
 
 def _compare(folder, expected, request, verify):
-    if set(os.listdir(folder.fd)) != RECORD_FILES:
+    if set(directory_entries(folder.fd)) != RECORD_FILES:
         fail()
     with ExitStack() as pins:
         observed = {name: pins.enter_context(PrivateFile(folder, name, LIMITS[name])) for name in RECORD_FILES}
@@ -214,13 +215,13 @@ def _compare(folder, expected, request, verify):
 
 def _reserve(journal, result, expected, request, verify):
     slot, pending = result.predecessor_slot, f'.{result.predecessor_slot}.preparing'
-    entries = set(os.listdir(journal.fd))
+    entries = set(directory_entries(journal.fd))
     if slot in entries:
         if pending in entries:
             fail()
     else:
         with _subdirectory(journal, pending, create=True) as scratch:
-            if set(os.listdir(scratch.fd)) - (RECORD_FILES | {'.' + name + '.pending' for name in RECORD_FILES}):
+            if set(directory_entries(scratch.fd)) - (RECORD_FILES | {'.' + name + '.pending' for name in RECORD_FILES}):
                 fail()
             # Pin the exact candidate before copying any certificate or key.
             for name, body in expected.items():
@@ -303,7 +304,7 @@ def hold_secondary_renewal(predecessor_slot, receipt_sha256, **authority):
             root, anchor, historical, current, request, binding, package, backend_keys, verify_authority),
           _subdirectory(root, DIRECTORY) as journal):
         fcntl.flock(journal.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        if f'.{predecessor_slot}.preparing' in os.listdir(journal.fd):
+        if f'.{predecessor_slot}.preparing' in directory_entries(journal.fd):
             fail()
         with (_subdirectory(journal, predecessor_slot) as saved,
               PrivateFile(saved, 'chain.pem', LIMITS['chain.pem']) as chain,

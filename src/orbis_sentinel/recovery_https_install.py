@@ -29,7 +29,7 @@ from .recovery_https_edge import (BACKEND_FILES, HOSTNAME, LOCAL_BIND, LOCAL_ING
 from .recovery_listener_install import _canonical, _make_protected_directory, _new_file, _read_fixed
 from . import recovery_tailscale_units as relay_units
 from .recovery_worker_provision import _read, _subdirectory
-from .writer_journal import seal
+from .writer_journal import directory_entries, seal
 
 STATE = publisher.STATE / 'recovery-https'
 UNIT_ROOT = Path('/etc/systemd/system')
@@ -724,7 +724,7 @@ class EdgeSystem:
         _make_protected_directory(ENV.parent, private=False)
         _make_protected_directory(dropin, private=False)
         with closing(publisher._Pins()) as pins:
-            names = set(os.listdir(pins.directory(dropin)))
+            names = set(directory_entries(pins.directory(dropin)))
             if names - {'10-installation.conf', '.10-installation.conf.pending'}:
                 fail()
         _new_file(dropin / '10-installation.conf', self.dropin(config), 0o644)
@@ -748,7 +748,7 @@ class EdgeSystem:
         protected.extend(((ENV, self.environment(package), 0o600),
                           (dropin / '10-installation.conf', self.dropin(request['profile']), 0o644)))
         with closing(publisher._Pins()) as pins:
-            if set(os.listdir(pins.directory(dropin))) != {'10-installation.conf'}:
+            if set(directory_entries(pins.directory(dropin))) != {'10-installation.conf'}:
                 fail()
             for path, value, mode in protected:
                 if _read_fixed(pins, path, mode) != value:
@@ -1416,7 +1416,7 @@ def _stage_backend_bundle(generation,credential,authorize):
             authorize()
             sources.verify()
             _exact_component(directory,name,body)
-        if set(os.listdir(directory.fd)) != set(BACKEND_FILES):
+        if set(directory_entries(directory.fd)) != set(BACKEND_FILES):
             fail()
         sources.verify()
         directory.verify()
@@ -3965,7 +3965,7 @@ def socket_identity(pid, address, port, *, inherited=None):
             descriptors = os.open('fd',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC,dir_fd=fd)
             try:
                 matched = []
-                names = tuple(os.listdir(descriptors)) if inherited is None else (str(inherited),)
+                names = tuple(directory_entries(descriptors)) if inherited is None else (str(inherited),)
                 if len(names) > 512:
                     fail()
                 for name in names:
@@ -4271,7 +4271,7 @@ class EdgeAttachment:
                     or pins.children(self.dropin.parent,None) != {path.name for path in self.dropin_paths}
                     or _read_fixed(pins,self.directory/'public.json',0o600) != encoded(
                         self.anchor if self.anchor is not None else self.public.reference)
-                    or set(os.listdir(pins.directory(self.directory,0o700))) != {'edge.json','public.json'}):
+                    or set(directory_entries(pins.directory(self.directory,0o700))) != {'edge.json','public.json'}):
                 fail()
             if self.public.request.get('schema') in RENEWABLE_INGRESS and _migrated_layout(
                     self.root,pins,marker,self.packet) != self.migration:
@@ -4317,7 +4317,7 @@ class EdgeAttachment:
                 selected.verify()
         _make_protected_directory(self.dropin.parent,private=False)
         with closing(publisher._Pins()) as files:
-            if set(os.listdir(files.directory(self.dropin.parent))) - {ATTACH_DROPIN,'.'+ATTACH_DROPIN+'.pending'}:
+            if set(directory_entries(files.directory(self.dropin.parent))) - {ATTACH_DROPIN,'.'+ATTACH_DROPIN+'.pending'}:
                 fail()
             if self.schema == BUNDLED_ATTACH_SCHEMA:
                 _verify_selected_backend(files,self.selected_generation,self.schema,self.credential())
@@ -4344,7 +4344,7 @@ class EdgeAttachment:
             if attachment is self:
                 expected.update(zip(BACKEND_FILES,_backend_hashes(self.credential())))
             limits = dict(zip((*TRUST_FILES,*BACKEND_FILES),(2048,65536,MAX_KEY,4096,MAX_KEY,MAX_KEY,MAX_KEY)))
-            if set(os.listdir(fd)) != set(expected):
+            if set(directory_entries(fd)) != set(expected):
                 fail()
             for name, sha in expected.items():
                 item = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
@@ -4484,7 +4484,7 @@ class EdgeAttachment:
             return restored
         with closing(publisher._Pins()) as pins:
             content = _read_fixed(pins,self.dropin,0o644,optional=True)
-            names = set(os.listdir(pins.directory(self.dropin.parent)))
+            names = set(directory_entries(pins.directory(self.dropin.parent)))
             if names != ({ATTACH_DROPIN} if content is not None else set()):
                 fail()
             if content is not None:
@@ -4501,7 +4501,7 @@ class EdgeAttachment:
         system.verify_files(public.package,public.request)
         self._reload_state(system)
         with closing(publisher._Pins()) as pins:
-            if os.listdir(pins.directory(self.dropin.parent)):
+            if directory_entries(pins.directory(self.dropin.parent)):
                 fail()
             pins.verify()
         _command(SYSTEMCTL,'daemon-reload')

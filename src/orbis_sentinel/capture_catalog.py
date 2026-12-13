@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import contextmanager, ExitStack
 
+from .writer_journal import directory_entries
 from . import verification as v
 
 _OWNER_UID = 0
@@ -137,7 +138,7 @@ def _dir(parent, name):
 
 
 def _names(fd):
-    names = os.listdir(fd)
+    names = directory_entries(fd)
     if len(names) > _MAX_ENTRIES:
         _fail()
     return set(names)

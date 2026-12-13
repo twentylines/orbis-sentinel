@@ -543,9 +543,7 @@ test('switching sign-in methods clears secrets, changes native validation and re
   assert.equal(ui.element('totp').required, true);
   assert.equal(ui.element('recovery-key').required, false);
   assert.equal(ui.focus(), 'username');
-  ui.element('appearance').value = 'dark';
-  ui.element('appearance').fire('change');
-  assert.deepEqual(ui.storage, [['orbis-sentinel.appearance', 'dark']]);
+  assert.deepEqual(ui.storage, []);
   await ui.release();
 });
 
@@ -989,4 +987,13 @@ test('page navigation preserves pending reconciliation through a late dispatch r
   await new Promise(setImmediate);
   assert.equal(ui.element('review-return').hidden, true);
   assert.equal(ui.calls.filter(({ route }) => route === 'controller-return').length, 1);
+});
+
+test('only fresh readings move the installation steps', () => {
+  for (const [phase, step] of [['downloading', 0], ['installing', 1], ['starting', 2], ['verifying', 3]]) {
+    const value = progressEnvelope(updateJob({ phase }));
+    assert.equal(progressView(value).step, step);
+    assert.equal(progressView({ ...value, ageMs: 5001 }).phase, 'Unavailable');
+    assert.equal(progressView({ ...value, sourceState: 'stale' }).phase, 'Unavailable');
+  }
 });

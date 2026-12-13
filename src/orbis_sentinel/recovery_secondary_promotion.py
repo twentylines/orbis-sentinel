@@ -16,7 +16,7 @@ from . import recovery_secondary_admission as admission, recovery_secondary_http
 from . import recovery_tailscale as tailscale
 from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fail, hash_value
 from .recovery_worker_provision import _subdirectory
-from .writer_journal import mount_id
+from .writer_journal import directory_entries, mount_id
 
 from . import recovery_secondary_renewal as renewal
 
@@ -85,7 +85,7 @@ def _published_records(pins, operations, deployment):
     parsed, transport = _deployment_receipt(deployment, review, approval, terminal)
 
     def verify():
-        if set(os.listdir(directory.fd)) != admission.PUBLIC_FILES:
+        if set(directory_entries(directory.fd)) != admission.PUBLIC_FILES:
             fail()
         for source in sources:
             source.verify()
@@ -170,8 +170,8 @@ def _read_preflight(pins, state, review, previous, next_review, transport):
 
     def verify():
         journal.verify()
-        if (f'.{review.predecessor_slot}.preparing' in os.listdir(journal.fd)
-                or set(os.listdir(stage.fd)) != renewal.RECORD_FILES):
+        if (f'.{review.predecessor_slot}.preparing' in directory_entries(journal.fd)
+                or set(directory_entries(stage.fd)) != renewal.RECORD_FILES):
             fail()
         for source in sources.values():
             source.verify()
@@ -232,7 +232,7 @@ def _link(folder, name):
 
 
 def _marker(folder, name):
-    names = set(os.listdir(folder.fd))
+    names = set(directory_entries(folder.fd))
     pending = f'.{name}.pending'
     if name in names and pending in names:
         fail()
@@ -295,7 +295,7 @@ class _Transaction:
     def _active(self):
         self.verify_ownership()
         self.folder.verify()
-        if set(os.listdir(self.store.fd)) != {'active', 'operations'}:
+        if set(directory_entries(self.store.fd)) != {'active', 'operations'}:
             fail()
         active = _link(self.store, 'active')
         if active is None:
@@ -385,7 +385,7 @@ class _Transaction:
         return PromotionResult(outcome, self.expected, active[0])
 
     def _begin(self):
-        inventory = set(os.listdir(self.folder.fd))
+        inventory = set(directory_entries(self.folder.fd))
         if inventory - (MARKERS | LINKS | {f'.{name}.pending' for name in MARKERS}):
             fail()
         active = self._active()
@@ -515,7 +515,7 @@ def _retain_proved_successor(operations, deployment, records, verify):
     """Materialize the exact terminal receipt last under the existing promotion lock."""
     verify()
     with _subdirectory(operations, deployment.operation, create=True) as directory:
-        names = set(os.listdir(directory.fd))
+        names = set(directory_entries(directory.fd))
         permitted = set(records) | {f'.{name}.pending' for name in records}
         if names - permitted or any({name, f'.{name}.pending'} <= names for name in records):
             fail()
@@ -531,7 +531,7 @@ def _retain_proved_successor(operations, deployment, records, verify):
             directory.verify()
             verify()
             retained._exact_component(directory, name, body)
-        if set(os.listdir(directory.fd)) != admission.PUBLIC_FILES:
+        if set(directory_entries(directory.fd)) != admission.PUBLIC_FILES:
             fail()
         verify()
 
@@ -631,7 +631,7 @@ def prepare_proved_secondary_promotion(operation, expected_review_sha256, *, pac
                         fail()
                 return True
 
-            journal_started = set(os.listdir(folder.fd)) - {'intent.json', '.intent.json.pending'}
+            journal_started = set(directory_entries(folder.fd)) - {'intent.json', '.intent.json.pending'}
             if journal_started and not promote:
                 fail()
             if not journal_started:

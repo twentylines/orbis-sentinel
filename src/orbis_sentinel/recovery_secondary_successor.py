@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 
+from .writer_journal import directory_entries
 from . import host_source_publication as publisher, recovery_https_install as retained
 from . import recovery_secondary_admission as admission, recovery_secondary_credential_writer as credentials
 from . import recovery_secondary_https_namespace as secondary, recovery_secondary_install as native
@@ -113,7 +114,7 @@ def _retain_public_stage(state, journal, candidate, verify):
         fcntl.flock(generations.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with _subdirectory(generations, candidate.generation, create=True) as directory, ExitStack() as pins:
             allowed = secondary.FILES | {f'.{name}.pending' for name in secondary.FILES}
-            if set(os.listdir(directory.fd)) - allowed:
+            if set(directory_entries(directory.fd)) - allowed:
                 fail()
             sources = {name: pins.enter_context(PrivateFile(journal, name, renewal.LIMITS[name]))
                        for name in secondary.FILES}
@@ -121,7 +122,7 @@ def _retain_public_stage(state, journal, candidate, verify):
             for name, source in sources.items():
                 retained._exact_component(directory, name, source.body)
                 source.verify()
-            if set(os.listdir(directory.fd)) != secondary.FILES:
+            if set(directory_entries(directory.fd)) != secondary.FILES:
                 fail()
             directory.verify()
             generations.verify()

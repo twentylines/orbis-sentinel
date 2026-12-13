@@ -10,6 +10,7 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+from .writer_journal import directory_entries
 from . import host_source_publication as publisher, recovery_backend_tls as tls
 from . import recovery_https_install as retained, recovery_tailscale as tailscale
 from .bootstrap_source import PrivateDirectory, PrivateFile, digest, encoded, fail, hash_value
@@ -109,7 +110,7 @@ def _hold_request(inputs, operation, package_sha256, predecessor, listen_port,
 
 
 def _inventory(root):
-    names = set(os.listdir(root.fd))
+    names = set(directory_entries(root.fd))
     if (names - {INTENT, RECEIPT, PENDING_INTENT, PENDING_RECEIPT}
             or {INTENT, PENDING_INTENT} <= names or {RECEIPT, PENDING_RECEIPT} <= names
             or (names & {RECEIPT, PENDING_RECEIPT} and INTENT not in names)):

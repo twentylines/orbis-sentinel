@@ -21,6 +21,15 @@ _MAX_RECORDS = 1024
 _MAX_SOURCES = 2048
 
 
+def directory_entries(directory):
+    # Btrfs can retain the end of a previous listing across writes on a held fd.
+    current = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        return os.listdir(current)
+    finally:
+        os.close(current)
+
+
 class WriterJournalError(RuntimeError):
     def __init__(self):
         super().__init__('The host credential journal requires recovery.')
@@ -101,7 +110,7 @@ class WriterJournal:
                         or (current == self.directory and (info.st_uid != _OWNER_UID or stat.S_IMODE(info.st_mode) != 0o700))):
                     fail()
             root = self._directories[-1][1]
-            empty = not os.listdir(root)
+            empty = not directory_entries(root)
             self._lock = os.open('writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=root)
             self._lock_seal = seal(os.fstat(self._lock))
             self._regular(self._lock, 'writer.lock', 1)
@@ -140,7 +149,7 @@ class WriterJournal:
             finally:
                 os.close(current)
         root = self._directories[-1][1]
-        if set(os.listdir(root)) != {'writer.lock', 'sources', 'state.json'}:
+        if set(directory_entries(root)) != {'writer.lock', 'sources', 'state.json'}:
             fail()
         if seal(self._regular(self._lock, 'writer.lock', 1)) != self._lock_seal:
             fail()
@@ -152,7 +161,7 @@ class WriterJournal:
                 fail()
         finally:
             os.close(current)
-        names = os.listdir(self._sources)
+        names = directory_entries(self._sources)
         if len(names) > _MAX_SOURCES or any(not hash_value(name) for name in names):
             fail()
 
@@ -242,7 +251,7 @@ class WriterJournal:
         if type(body) is not bytes or not 1 <= len(body) <= 65536:
             fail()
         name = digest(body)
-        names = os.listdir(self._sources)
+        names = directory_entries(self._sources)
         if any(not hash_value(item) for item in names):
             fail()
         if name not in names:

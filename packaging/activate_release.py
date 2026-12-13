@@ -319,6 +319,15 @@ class Systemd:
         value = dict(pairs)
         if set(value) != set(properties):
             raise ActivationError('Systemd unit observation is incomplete')
+        vendor = Path('/usr/lib/systemd/system/service.d/10-timeout-abort.conf')
+        if str(vendor) in value['DropInPaths'].split():
+            info = vendor.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                    or vendor.resolve() != vendor or value['NeedDaemonReload'] != 'no'
+                    or [s.strip() for s in vendor.read_text().splitlines() if s.strip() and not s.lstrip().startswith('#')]
+                        != ['[Service]', 'TimeoutStopFailureMode=abort']):
+                raise ValueError('Unexpected vendor timeout policy')
+            value['DropInPaths'] = ' '.join(path for path in value['DropInPaths'].split() if path != str(vendor))
         return value
 
     def stop(self):

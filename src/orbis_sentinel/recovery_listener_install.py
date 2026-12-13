@@ -26,7 +26,7 @@ from . import recovery_sessions
 from .recovery_sessions import _LISTENER_SETUP_STORE as STORE_BINDING
 from .recovery_worker import validate_capability
 from .recovery_worker_provision import WorkerProvision, _docker_output, _read, _subdirectory, require_retained_worker
-from .writer_journal import directory_seal, mount_id, seal
+from .writer_journal import directory_entries, directory_seal, mount_id, seal
 
 OPERATIONS = 'recovery-listener-install-operations'
 SETUP_CONFIG = Path('/etc/orbis-sentinel/recovery-setup.json')
@@ -230,7 +230,7 @@ def reserve_store(directory, setup):
     with PrivateDirectory(path) as root:
         current = _read(root, STORE_BINDING, optional=True)
         if current is None:
-            if set(os.listdir(root.fd)) - {'config.json', 'recovery.lock', '.' + STORE_BINDING + '.pending'}:
+            if set(directory_entries(root.fd)) - {'config.json', 'recovery.lock', '.' + STORE_BINDING + '.pending'}:
                 fail()
             _new_file(path / STORE_BINDING, expected, 0o600)
         elif current != expected or _read(root, '.' + STORE_BINDING + '.pending', optional=True) is not None:
@@ -515,7 +515,7 @@ def _new_listener_footprint(product, port):
         pins.verify()
     if os.path.lexists(floor.RECOVERY_ROOT):
         with PrivateDirectory(floor.RECOVERY_ROOT) as directory:
-            if os.listdir(directory.fd):
+            if directory_entries(directory.fd):
                 fail()
     status = _status(product)
     if (status['LoadState'] != 'not-found' or status['ActiveState'] != 'inactive' or status['SubState'] != 'dead'
@@ -1279,7 +1279,7 @@ def _prove_attempt(journal, plan, intent, check):
             partial = _read(scope,'.proof.json.pending',optional=True)
             if bound is None and body is None and partial is None:
                 # A crash between mkdir and the immutable initial bound write.
-                if set(os.listdir(scope.fd)) - {'.bound.json.pending'}:
+                if set(directory_entries(scope.fd)) - {'.bound.json.pending'}:
                     fail()
                 staged = _read(scope,'.bound.json.pending',optional=True)
                 if staged not in (None,expected):

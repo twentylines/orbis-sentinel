@@ -15,7 +15,7 @@ from .recovery_listener_install import _canonical
 from .recovery_secondary_review import REVIEW, require_backend_binding
 from .recovery_sessions import SecondaryRecoveryAdmission
 from .recovery_worker_provision import _subdirectory
-from .writer_journal import seal
+from .writer_journal import directory_entries, seal
 
 
 STORE = STATE / 'secondary-admission'
@@ -62,7 +62,7 @@ class SecondaryTransportAdmission:
 
 
 def _selected(root):
-    if set(os.listdir(root.fd)) != {'active', 'operations'}:
+    if set(directory_entries(root.fd)) != {'active', 'operations'}:
         fail()
     identity = seal(os.stat('active', dir_fd=root.fd, follow_symlinks=False))
     operation = _prior_link(root, directory='operations')
@@ -173,11 +173,11 @@ def _pending_operation(operation, *, create):
         _make_role_root(STORE)
     with PrivateDirectory(STORE) as root:
         fcntl.flock(root.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if set(os.listdir(root.fd)) - {'operations'}:
+        if set(directory_entries(root.fd)) - {'operations'}:
             fail()
         with (_subdirectory(root, 'operations', create=create) as operations,
               _subdirectory(operations, operation, create=create) as directory):
-            if set(os.listdir(directory.fd)) - {'review.json', '.review.json.pending',
+            if set(directory_entries(directory.fd)) - {'review.json', '.review.json.pending',
                                                   'approval.json', '.approval.json.pending'}:
                 fail()
             yield directory
@@ -205,7 +205,7 @@ def approve_secondary_review(operation, review_sha256, remote_pair_sha256, appro
         fail()
     with (_pending_operation(operation, create=False) as directory,
           PrivateFile(directory, 'review.json', 16384) as review):
-        if digest(review.body) != review_sha256 or '.review.json.pending' in os.listdir(directory.fd):
+        if digest(review.body) != review_sha256 or '.review.json.pending' in directory_entries(directory.fd):
             fail()
         _, binding = _approval_binding(operation, review.body, remote_pair_sha256)
         approval = encoded({'schema': APPROVAL, **binding, 'approvalId': approval_id})
@@ -226,7 +226,7 @@ def hold_secondary_launch_approval(operation, approval_sha256, verify_current):
         pending, _ = _approval_parts(operation, review.body, approval.body, approval_sha256)
 
         def check_custody():
-            if set(os.listdir(directory.fd)) != {'review.json', 'approval.json'}:
+            if set(directory_entries(directory.fd)) != {'review.json', 'approval.json'}:
                 fail()
             directory.verify()
             review.verify()
@@ -253,7 +253,7 @@ def hold_retained_secondary_launch_approval(operation, approval_sha256):
         expected_root = {'operations', 'active'} if active else {'operations'}
         files = {'review.json', 'approval.json'}
         complete = None
-        if 'complete.json' in os.listdir(directory.fd):
+        if 'complete.json' in directory_entries(directory.fd):
             complete = resources.enter_context(PrivateFile(directory, 'complete.json', 4096))
             expected = encoded({'schema': COMPLETE, **binding, 'approvalSha256': approval_sha256, 'phase': 'complete'})
             if complete.body != expected:
@@ -265,8 +265,8 @@ def hold_retained_secondary_launch_approval(operation, approval_sha256):
         def check():
             for pinned in (parent, root, operations, directory, review, approval):
                 pinned.verify()
-            if (set(os.listdir(root.fd)) != expected_root or _prior_link(root, directory='operations') != active
-                    or set(os.listdir(directory.fd)) != files):
+            if (set(directory_entries(root.fd)) != expected_root or _prior_link(root, directory='operations') != active
+                    or set(directory_entries(directory.fd)) != files):
                 fail()
             if complete is not None:
                 complete.verify()
@@ -307,7 +307,7 @@ def publish_initial(operation, approval_sha256, verify_current):
         transport = _check_receipt(operation, review.body, approval.body, terminal)
         files = {'review.json', 'approval.json'}
         complete = None
-        if 'complete.json' in os.listdir(directory.fd):
+        if 'complete.json' in directory_entries(directory.fd):
             complete = retained.enter_context(PrivateFile(directory, 'complete.json', 4096))
             files.add('complete.json')
         if (previous or pending) and complete is None:
@@ -316,9 +316,9 @@ def publish_initial(operation, approval_sha256, verify_current):
         def check_custody():
             for protected in (parent, root, operations, directory, review, approval):
                 protected.verify()
-            if (set(os.listdir(root.fd)) != expected_root
-                    or set(os.listdir(directory.fd)) != files
-                    or any(not hash_value(name) for name in os.listdir(operations.fd))
+            if (set(directory_entries(root.fd)) != expected_root
+                    or set(directory_entries(directory.fd)) != files
+                    or any(not hash_value(name) for name in directory_entries(operations.fd))
                     or _prior_link(root, directory='operations') != previous
                     or _prior_link(root, name=PENDING, directory='operations') != pending):
                 fail()
@@ -370,10 +370,10 @@ def retire_active(operation, complete_sha256):
             _check_receipt(operation, review.body, approval.body, terminal.body)
             if digest(terminal.body) != complete_sha256:
                 fail()
-            before = set(os.listdir(directory.fd))
+            before = set(directory_entries(directory.fd))
             marker = 'retired.json'
             after = {*PUBLIC_FILES, marker}
-            if set(os.listdir(root.fd)) != expected_root or before not in (PUBLIC_FILES, after):
+            if set(directory_entries(root.fd)) != expected_root or before not in (PUBLIC_FILES, after):
                 fail()
             if active is None and before != after:
                 fail()
@@ -385,7 +385,7 @@ def retire_active(operation, complete_sha256):
                     fail()
                 for protected in (parent, root, operations, directory, review, approval, terminal, retired):
                     protected.verify()
-                if (set(os.listdir(root.fd)) != expected_root or set(os.listdir(directory.fd)) != after
+                if (set(directory_entries(root.fd)) != expected_root or set(directory_entries(directory.fd)) != after
                         or _prior_link(root, directory='operations') != active):
                     fail()
                 if active:
@@ -413,8 +413,8 @@ def _hold_selected():
                 operations.verify()
                 for receipt in (review, approval, terminal):
                     receipt.verify()
-                if (set(os.listdir(directory.fd)) != PUBLIC_FILES or _selected(root) != selected
-                        or any(not hash_value(name) for name in os.listdir(operations.fd))):
+                if (set(directory_entries(directory.fd)) != PUBLIC_FILES or _selected(root) != selected
+                        or any(not hash_value(name) for name in directory_entries(operations.fd))):
                     fail()
 
             check_custody()
