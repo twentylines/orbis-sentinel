@@ -108,13 +108,20 @@ def validate_progress(value):
     job = value["job"]
     if job is None:
         return value
-    if (type(job) is not dict or set(job) not in ({"id", "state", "targetTag", "phase"}, {"id", "state", "targetTag", "phase", "download"})
+    if (type(job) is not dict or not {"id", "state", "targetTag", "phase"} <= set(job)
+            or set(job) - {"id", "state", "targetTag", "phase", "download", "component"}
             or type(job["id"]) is not str or not _ID.fullmatch(job["id"])
             or type(job["targetTag"]) is not str or len(job["targetTag"]) > 100 or not _TAG.fullmatch(job["targetTag"])
             or type(job["state"]) is not str or job["state"] not in {"queued", "running", "recovering", "complete", "failed", "interrupted"}
             or job["phase"] not in (None, "preparing", "downloading", "updating-sentinel", "updating-host",
                                      "installing", "restarting", "starting", "verifying", "recovering")):
         raise ValueError("progress is unavailable")
+    if "component" in job:
+        work = job["component"]
+        if (job["state"] != "running" or job["phase"] not in ("updating-host", "updating-sentinel")
+                or not _exact(work, {"completed", "total"}) or not _count(work["completed"])
+                or not _count(work["total"]) or not 0 < work["total"] <= 64 or work["completed"] > work["total"]):
+            raise ValueError("progress is unavailable")
     if "download" in job:
         item = job["download"]
         if (not _exact(item, {"schema", "phase", "currentBytes", "totalBytes", "totalKnown", "alreadyCached", "layersComplete", "layersTotal", "updatedAt"})
@@ -189,7 +196,8 @@ class ObserverClient:
             if self._peer_uid(connection) != 0:
                 raise ValueError("observer peer is unavailable")
             timeout()
-            connection.sendall(("GET " + route + " HTTP/1.1\r\nHost: observer\r\nConnection: close\r\n\r\n").encode("ascii"))
+            counts = "X-Orbis-Progress: components\r\n" if route == "/v2/core-operation/progress" else ""
+            connection.sendall(("GET " + route + " HTTP/1.1\r\nHost: observer\r\n" + counts + "Connection: close\r\n\r\n").encode("ascii"))
             data = b""
             while b"\r\n\r\n" not in data:
                 timeout()

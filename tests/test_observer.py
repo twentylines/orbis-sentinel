@@ -39,6 +39,13 @@ class ValidationTests(unittest.TestCase):
             validate_capture({**capture(), "completedBytes": 2, "totalBytes": 1}, POINT)
 
     def test_all_phases_and_no_job_are_observations_only(self):
+        measured = progress("updating-host")
+        measured["job"]["component"] = {"completed": 4, "total": 6}
+        self.assertEqual(validate_progress(measured), measured)
+        for invalid in (True, 7, -1, 1.5):
+            measured["job"]["component"]["completed"] = invalid
+            with self.assertRaises(ValueError):
+                validate_progress(measured)
         self.assertEqual(validate_progress({"version": 1, "job": None}), {"version": 1, "job": None})
         for phase in (None, "preparing", "downloading", "updating-sentinel", "updating-host",
                       "installing", "restarting", "starting", "verifying", "recovering"):
