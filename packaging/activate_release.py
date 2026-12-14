@@ -310,7 +310,7 @@ class Systemd:
         finally:
             parent.close()
 
-    def inspect(self, name):
+    def inspect(self, name, *, pending_observer=False):
         properties = tuple(key for key in PROPERTIES if key != 'MainPID' or name.endswith('.service'))
         output = self.run('show', name, '--property=' + ','.join(properties))
         pairs = [line.split('=', 1) for line in output.splitlines()]
@@ -323,7 +323,10 @@ class Systemd:
         if str(vendor) in value['DropInPaths'].split():
             info = vendor.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
-                    or vendor.resolve() != vendor or value['NeedDaemonReload'] != 'no'
+                    or vendor.resolve() != vendor
+                    # Installing the two observer drop-ins intentionally dirties
+                    # these units until the coordinated daemon-reload.
+                    or value['NeedDaemonReload'] not in ({'yes', 'no'} if pending_observer else {'no'})
                     or [s.strip() for s in vendor.read_text().splitlines() if s.strip() and not s.lstrip().startswith('#')]
                         != ['[Service]', 'TimeoutStopFailureMode=abort']):
                 raise ValueError('Unexpected vendor timeout policy')
@@ -923,7 +926,7 @@ def _current_retention(root, state, ticket):
 
 
 def _observer_host(systemd, profile, *, pending=False):
-    observed = systemd.inspect('orbis-host.service')
+    observed = systemd.inspect('orbis-host.service', pending_observer=pending)
     drop_in = str(_observer_paths()['host']) if profile is not None else ''
     if (observed.get('LoadState') != 'loaded'
             or observed.get('FragmentPath') != str(UNITS / 'orbis-host.service')
@@ -1138,7 +1141,7 @@ def _observer_pending(systemd, admission, version):
         raise RecoveryRequired('The original Host changed during observer preparation')
     expected_drop_in = str(_observer_paths()['collector']) if admission['originalProfile'] is not None else ''
     for name in UNIT_HASHES:
-        value = systemd.inspect(name)
+        value = systemd.inspect(name, pending_observer=True)
         if (value.get('LoadState') != 'loaded' or value.get('FragmentPath') != str(UNITS / name)
                 or value.get('DropInPaths') != (expected_drop_in if name.endswith('.service') else '')
                 or value.get('NeedDaemonReload') not in {'yes', 'no'} or value.get('ActiveState') != 'active'

@@ -23,7 +23,7 @@ class ScopedSupervisor:
     def __getattr__(self, name):
         return getattr(self.fixture.systemd, name)
 
-    def inspect(self, name):
+    def inspect(self, name, *, pending_observer=False):
         f = self.fixture
         if name == 'orbis-host.service':
             return {'LoadState': 'loaded', 'FragmentPath': str(f.units / name),

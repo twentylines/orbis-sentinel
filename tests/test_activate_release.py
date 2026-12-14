@@ -876,6 +876,26 @@ class SupervisorObservationTests(unittest.TestCase):
                 activate._ready(systemd, '1.2.3', timeout=0)
             health.assert_not_called()
 
+    def test_vendor_timeout_accepts_pending_reload_only_during_observer_change(self):
+        vendor = Path('/usr/lib/systemd/system/service.d/10-timeout-abort.conf')
+        value = dict.fromkeys(activate.PROPERTIES, '')
+        value.update(DropInPaths=f'{vendor} /etc/foreign.conf', NeedDaemonReload='yes')
+        output = '\n'.join(key + '=' + item for key, item in value.items())
+        service = activate.Systemd()
+        with mock.patch.object(service, 'run', return_value=output), \
+                mock.patch.object(Path, 'lstat', return_value=SimpleNamespace(st_mode=0o100644, st_uid=0)), \
+                mock.patch.object(Path, 'resolve', return_value=vendor), \
+                mock.patch.object(Path, 'read_text', return_value='[Service]\nTimeoutStopFailureMode=abort') as read:
+            with self.assertRaises(ValueError):
+                service.inspect('orbis-host.service')
+            for name in ('orbis-host.service', 'orbis-sentinel.service'):
+                observed = service.inspect(name, pending_observer=True)
+                self.assertEqual(observed['DropInPaths'], '/etc/foreign.conf')
+                self.assertEqual(observed['NeedDaemonReload'], 'yes')
+            read.return_value += '\nEnvironment=OTHER=1'
+            with self.assertRaises(ValueError):
+                service.inspect('orbis-host.service', pending_observer=True)
+
     def test_socket_properties_do_not_require_a_service_only_main_pid(self):
         value = dict.fromkeys((key for key in activate.PROPERTIES if key != 'MainPID'), '')
         value.update(LoadState='loaded', ActiveState='active', SubState='running')
