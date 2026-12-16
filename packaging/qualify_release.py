@@ -57,10 +57,10 @@ def archive_digest(path: Path):
         os.close(descriptor)
 
 
-def qualify_release(source: Path, output: Path):
+def qualify_release(source: Path, output: Path, console_dir: Path | None = None):
     output = output.absolute()
     output.mkdir(mode=0o700)
-    result = build_release(source, output / "archive")
+    result = build_release(source, output / "archive", console_dir) if console_dir is not None else build_release(source, output / "archive")
     artifact = Path(result["artifact"])
     releases = output / "staged"
     releases.mkdir(mode=0o755)
@@ -93,9 +93,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--output", type=Path, required=True, help="A new directory under a trusted project workspace")
+    parser.add_argument("--console-dir", type=Path, help="Production recovery console build to include in qualification")
     args = parser.parse_args()
     try:
-        result = qualify_release(args.source, args.output)
+        result = qualify_release(args.source, args.output, args.console_dir)
     except (ValueError, OSError, subprocess.SubprocessError):
         parser.exit(1, "Package qualification failed; no service was activated.\n")
     print(json.dumps(result, sort_keys=True))

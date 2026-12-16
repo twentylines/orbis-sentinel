@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Orbis Sentinel</title>
+<style>
+  :root { color-scheme: dark; font: 100%/1.5 system-ui,sans-serif; color:#f5f5f7; background:#101011 }
+  * { box-sizing:border-box }
+  body { margin:0 }
+  #rescue { width:min(100% - 2rem, 62rem); margin:auto; padding-block:1.5rem }
+  #rescue header, #rescue nav { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.8rem }
+  #rescue section { margin:clamp(2rem,12vh,9rem) auto 1rem; max-width:34rem; border-radius:1.6rem; background:#1f1f21; padding:clamp(1.3rem,5vw,2.5rem) }
+  #rescue h1 { font-size:clamp(1.6rem,4vw,2rem); line-height:1.2; margin:0; letter-spacing:-.03em }
+  #rescue p { color:#bcbcc2; margin:.8rem 0 1.6rem }
+  #rescue :is(button,a) { display:inline-flex; align-items:center; justify-content:center; font:inherit; font-weight:600; font-size:.925rem;
+    text-decoration:none; cursor:pointer; background:#303033; color:inherit; border:none; border-radius:1rem; padding:.75rem 1.25rem; min-height:44px }
+  #rescue nav > * { flex:1 1 auto }
+  #rescue button { background:white; color:#171719 }
+  #rescue button:disabled { opacity:.55 }
+  #rescue [hidden] { display:none }
+  #rescue input { display:block; max-width:100%; margin:1rem 0; font:inherit }
+  #rescue small { display:block; color:#bcbcc2; margin-top:1rem }
+</style>
+</head>
+<body>
+<div id="rescue">
+  <header><strong>Orbis Sentinel</strong><a href="/">Return to Orbis</a></header>
+  <section>
+    <h1 id="heading">Recovery</h1>
+    <p id="summary" role="status">Connecting to Orbis…</p>
+    <form id="proof" hidden>
+      <label for="key">Sentinel recovery key</label>
+      <input id="key" required type="file" accept=".json">
+      <p>Recovery may restart Orbis or restore the previous version. Your apps stay installed.</p>
+      <button id="confirm" type="submit">Confirm recovery</button>
+      <small role="alert" id="notice"></small>
+    </form>
+    <nav><a id="independent" hidden>Independent recovery</a><a id="secure" hidden>Open secure recovery</a><a id="controls" href="/recovery/index.html" hidden>Controls</a><a id="review" href="/" hidden>Review reset</a><a id="progress" href="/updates" hidden>View update</a><button id="refresh" type="button">Refresh</button></nav>
+  </section>
+</div>
+<script>
+'use strict';
+(() => {
+  const find = (id) => document.getElementById(id);
+  // The enrolled portal has its own TLS listener and authentication. Never
+  // pass the dashboard session or recovery file to another origin.
+  try {
+    const value = sessionStorage.getItem('orbis-update-sentinel-portal-v1');
+    const url = new URL(value);
+    const local = host => /(^|\.)localhost\.?$|^127\.|^\[::1\]$/.test(host);
+    if (value.length <= 531 && url.href === value && url.protocol === 'https:' &&
+        url.pathname === '/sentinel/recovery/' && url.port !== '0' && !url.search &&
+        !url.hash && !url.username && !url.password && (!local(url.hostname) || local(location.hostname))) {
+      find('independent').href = url.href;
+      find('independent').hidden = false;
+    }
+  } catch { /* Recovery still works without session storage. */ }
+  let current, timer, checking = false, sending = false, accepted = false;
+  async function request(path, data) {
+    const response = await fetch(path, {
+      method: data ? 'POST' : 'GET', redirect: 'error', cache: 'no-store', credentials: 'omit',
+      signal: AbortSignal.timeout(data ? 15000 : 3500),
+      ...(data && {headers: {'Content-Type':'application/json'}, body:JSON.stringify(data)})
+    });
+    if (!response.ok) throw Error();
+    return response;
+  }
+  const read = async (path) => (await request(path)).json();
+  // The local key never leaves this origin. Host verifies a one-use proof
+  // against its own interrupted job and enrolled public key.
+  find('proof').onsubmit = async (event) => {
+    event.preventDefault();
+    if (!current || sending || accepted) return;
+    sending = true;
+    const binding = current;
+    find('confirm').disabled = true;
+    find('notice').textContent = '';
+    try {
+      const file = find('key').files[0];
+      if (!file || file.size > 8192) throw Error();
+      const key = JSON.parse(await file.text());
+      if (key.format !== 'orbis-update-key-v1' || key.origin !== location.origin || typeof key.publicKey !== 'string') throw Error();
+      const privateKey = await crypto.subtle.importKey('pkcs8',Uint8Array.from(atob(key.privateKey),c=>c.charCodeAt(0)),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
+      const send = async (body) => (await request('/_orbis/sentinel-recovery',body)).json();
+      const {nonce} = await send({});
+      if (!/^[a-f0-9]{64}$/.test(nonce) || binding !== current) throw Error();
+      const message = ['orbis-update-key-v1',location.origin,binding.id,binding.targetTag,nonce].join('\n');
+      const sig = await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'}, privateKey, new TextEncoder().encode(message));
+      if (binding !== current || !(await send({nonce,publicKey:key.publicKey,signature:btoa(String.fromCharCode(...new Uint8Array(sig)))})).accepted) throw Error();
+      accepted = true;
+      find('notice').textContent = 'Recovery started.';
+    } catch {
+      find('notice').textContent = 'Check the recovery key and update status before trying again.';
+    } finally {
+      find('key').value = '';
+      sending = false;
+      find('confirm').disabled = accepted;
+    }
+  };
+  // The signed release embeds its entire controls bundle here. During a
+  // rolling upgrade an older image can still supply the compatibility page.
+  const boot = find('console-boot');
+  const mountControls = null;
+  let mounted = false;
+  async function check() {
+    if (checking || sending || mounted) return;
+    checking = true;
+    clearTimeout(timer);
+    find('refresh').disabled = true;
+    try {
+      const [health, operation, progress] = await Promise.all(['/api/health','/api/system/operation-status','/api/system/core-update-progress'].map(path=>read(path).catch(()=>null)));
+      const job = progress?.version === 1 && progress.job;
+      const restoring = job?.state === 'recovering' || (job?.state === 'running' && job.phase === 'recovering');
+      const switching = operation?.state === 'downgrading' ? 'Downgrade' : 'Update';
+      const interrupted = job?.state === 'interrupted' && typeof job.id === 'string' && typeof job.targetTag === 'string';
+      const paused = operation?.state === 'resetting' && operation.stage === 'recovering';
+      const online = health?.status === 'ok' && !health.maintenance && health.details?.queue?.status === 'up';
+      if (current?.id !== job?.id || current?.targetTag !== job?.targetTag || !interrupted) {
+        current = interrupted ? job : undefined;
+        accepted = false;
+        find('key').value = '';
+        find('confirm').disabled = false;
+        find('notice').textContent = '';
+      }
+      find('proof').hidden = !current || location.protocol !== 'https:' || !crypto.subtle;
+      if (current && !online && find('independent').hidden) {
+        const info = await read('/_orbis/sentinel-portal').catch(()=>null);
+        if (typeof info?.url === 'string' && URL.canParse(info.url)) {
+          const portal = new URL(info.url);
+          if (portal.protocol === 'https:' && portal.hostname === location.hostname && portal.port !== '0' &&
+              portal.href === portal.origin + '/sentinel/recovery/') {
+            find('independent').href = portal.href;
+            find('independent').hidden = false;
+          }
+        }
+      }
+      find('secure').hidden = !current || online || location.protocol !== 'http:' || !find('independent').hidden;
+      if (!find('secure').hidden) find('secure').href = 'https://' + location.hostname + '/recovery/';
+      // A paused reset can deliberately report maintenance health even
+      // while the protected console session endpoints remain available.
+      find('controls').hidden = !online && !(paused && mountControls);
+      if (mountControls) find('controls').onclick = event => {
+        event.preventDefault();
+        mount();
+      };
+      find('review').hidden = !paused;
+      find('progress').hidden = !job || job.state === 'complete';
+      find('heading').textContent = paused ? 'Reset paused' : restoring ? 'Restoring the previous version' :
+        interrupted ? switching + ' interrupted' : online ? 'Orbis is online' : job?.state === 'running' ? switching + ' in progress' : 'Orbis is offline';
+      find('summary').textContent = paused ? 'Review your original account choice to continue.' :
+        restoring ? 'Orbis will reopen automatically.' :
+        interrupted ? (online ? 'Open Controls to review recovery.' : !find('independent').hidden ?
+          'Continue in independent recovery.' : 'Use your saved key to restore Orbis.') :
+        online ? 'Opening controls…' : 'Sentinel will reconnect when Orbis returns.';
+      // The authenticated controls are an enhancement. Never replace this page
+      // with a failed request, an update document or a login redirect.
+      if (online && !current && !paused && operation?.state !== 'resetting') {
+        if (mountControls) {
+          // Pre-session dashboards have their own protected controls. Do not
+          // mount an unlock form whose API is missing on the selected version.
+          const probe = await fetch('/api/system-reset/unlock', {
+            cache:'no-store', credentials:'same-origin', redirect:'error', signal:AbortSignal.timeout(3500)
+          });
+          if (probe.status !== 404) {
+            if ((!probe.ok && ![401,403].includes(probe.status)) || !(probe.headers.get('content-type') || '').includes('application/json')) throw Error();
+            return mount();
+          }
+          find('controls').onclick = null;
+        }
+        const response = await request('/recovery/index.html');
+        const text = await response.text();
+        if (text.includes('id="recovery-content"') && text.includes('type="module"')) location.replace('/recovery/index.html');
+      }
+    } catch {
+      find('summary').textContent = 'Orbis controls are unavailable. Sentinel will keep checking.';
+    } finally {
+      // Any offline, incompatible or failed probe restores independent recovery.
+      boot?.remove();
+      checking = false;
+      find('refresh').disabled = false;
+      if (!mounted) timer = setTimeout(check, 4000);
+    }
+  }
+  function mount() {
+    if (mounted || !mountControls) return;
+    try {
+      mountControls();
+      boot.replaceWith(...boot.childNodes);
+      mounted = true;
+      clearTimeout(timer);
+      find('rescue').hidden = true;
+    } catch {
+      boot?.remove();
+      find('summary').textContent = 'Orbis controls are unavailable.';
+    }
+  }
+  find('refresh').onclick = check;
+  window.addEventListener('online', check);
+  check();
+})();
+</script>
+</body>
+</html>

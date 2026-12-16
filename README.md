@@ -18,9 +18,17 @@ python3 -I bin/orbis-sentinel --socket /run/orbis-sentinel/api.sock
 
 The directory must be mode `0700`; existing socket paths are refused. Repeat `--disk-path /path` to monitor selected filesystems. The default is `/`. The service does not open a TCP port. Unix peer credentials restrict API access to root and the service user.
 
-Four read-only GET endpoints are available under `/sentinel/api/v1`: `health`, `status`, `telemetry` and `progress`. Status reports the running Sentinel source version. Orbis health remains `unknown`; a responding Sentinel or a completed update record does not establish Orbis health. Telemetry responses include their observation age and an explicit ready, starting, stale or unavailable state. A failed sampler is restarted only after its owned process exits; repeated failures stop automatic restarts.
+Read-only GET endpoints under `/sentinel/api/v1` include `health`, `status`, `telemetry`, `system-readings`, `progress`, `handoff-status` and `console`. Status reports the running Sentinel source version. Orbis health remains `unknown`; a responding Sentinel or a completed update record does not establish Orbis health. Telemetry responses include their observation age and an explicit ready, starting, stale or unavailable state. A failed sampler is restarted only after its owned process exits; repeated failures stop automatic restarts.
 
 The optional `--observer-socket` connects to an enrolled, read-only host progress socket. Sentinel verifies its root owner, group, permissions, inode identity, connected server credentials and protocol capability. It reports the protected update's actual phase and download byte counts. Missing, invalid or expired observations become unavailable; progress never authorizes a recovery action or establishes that routing can return to Orbis.
+
+## Recovery console
+
+The fixed GET route `/sentinel/api/v1/console` returns a versioned JSON envelope containing the recovery document. Only trusted local peers can read the socket. The normal dashboard and the maintenance responder serve this document at `/recovery/`. On a mixed installation they retain the previous static page until the new component is available.
+
+The Sentinel source tree carries a snapshot of the controls in `console/`. To refresh it, run `bun build recovery/index.html --production --minify --outdir <new-directory>` from the matching Orbis frontend with its locked dependencies. Review the new output, replace the four snapshot files together and qualify the Sentinel release. The build embeds the controls, stylesheet and font into the shell from `web/console.html`. Its full digest is part of the release manifest. A console change requires a new signed Sentinel identity in the coordinating Orbis release.
+
+The emergency view works without dashboard scripts. During maintenance, an interrupted update can be recovered with an enrolled key over HTTPS. The browser signs the challenge locally. Ordinary controls still require the operator session, and pending resets require explicit confirmation. The separately enrolled recovery HTTPS listener is required when neither the dashboard nor the maintenance responder can serve the usual address.
 
 ## Release staging
 

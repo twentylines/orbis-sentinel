@@ -37,6 +37,34 @@ class ReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
 
+    def test_console_release_is_self_contained_and_counted_in_inventory(self):
+        (self.source / "src/orbis_sentinel/console_page.py").write_text("pass\n")
+        (self.source / "web/console.html").write_text(
+            '<body><div id="rescue"></div><script>const boot = document.getElementById("console-boot"); const mountControls = null;</script></body>')
+        directory = self.source / "console"
+        directory.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            release.build_release(self.source, self.root / "missing")
+        (directory / "index.html").write_text(
+            '<link href="./index-1.css"><script src="./index-1.js"></script><body><main id="recovery-content"></main></body>')
+        (directory / "index-1.css").write_text("@font-face{src:url(./font.woff2)}")
+        (directory / "font.woff2").write_bytes(b"wOF2test")
+        js = directory / "index-1.js"
+        js.write_text("void import.meta.url;")
+        result = release.build_release(self.source, self.root / "complete")
+        with tarfile.open(result["artifact"]) as archive:
+            inventory = json.load(archive.extractfile("release.json"))["files"]
+            html = archive.extractfile("web/console-app.html").read()
+            self.assertEqual(len(inventory), result["files"])
+            self.assertEqual(inventory["web/console-app.html"]["sha256"], hashlib.sha256(html).hexdigest())
+            self.assertLess(html.index(b'<div id="console-boot">'), html.index(b'<div id="rescue">'))
+            self.assertIn(b'<script type="module">', html)
+            self.assertIn(b"void import.meta.url", html)
+            self.assertIn(b"data:font/woff2;base64,", html)
+        js.write_text("</script><script>unexpected()</script>")
+        with self.assertRaises(ValueError):
+            release.build_release(self.source, self.root / "bad")
+
     def test_reproducible_payload_manifest_and_permissions(self):
         first = release.build_release(self.source, self.root / "one")
         for path in self.source.rglob("*"):

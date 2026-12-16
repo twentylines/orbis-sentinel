@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import gzip
 import hashlib
 import io
@@ -200,7 +201,45 @@ def component_version(data: bytes) -> str:
     return versions[0]
 
 
-def build_release(source: Path, output: Path) -> dict[str, object]:
+def embedded_console(shell: bytes, directory: Path) -> bytes:
+    """Pin the production console and font inside the signed component inventory."""
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Expected a console build directory")
+    document = read_release_file(directory / "index.html")[0].decode("utf-8")
+
+    def asset(pattern, source):
+        matches = re.findall(pattern, source)
+        if len(matches) != 1:
+            raise ValueError("Invalid console asset reference")
+        return matches[0], read_release_file(directory / matches[0])[0]
+
+    _, js = asset(r'src="\./(index-[A-Za-z0-9_-]+\.js)"', document)
+    _, css = asset(r'href="\./(index-[A-Za-z0-9_-]+\.css)"', document)
+    style = css.decode("utf-8")
+    font_name, font = asset(r'url\(\./([A-Za-z0-9_-]+\.woff2)\)', style)
+    style = style.replace("./" + font_name, "data:font/woff2;base64," + base64.b64encode(font).decode("ascii"))
+    # React creates inert script nodes with this literal. Escape it inside
+    # the JS string so the outer HTML parser cannot terminate the module.
+    js = js.replace(b'<script></script>', br'\x3cscript>\x3c/script>')
+    markup = document.partition("<body>")[2].partition("</body>")[0]
+    if ('id="recovery-content"' not in markup or '<script' in markup.lower() or '</style' in style.lower()
+            or b'</script' in js.lower() or not font.startswith(b'wOF2')):
+        raise ValueError("Unexpected console build")
+    # Paint the same non-interactive panel before any probes. The control
+    # code still runs only after the dashboard compatibility check.
+    start = """const mountControls = () => {
+      if (!boot.isConnected) document.body.prepend(boot);
+"""
+    boot = ('<div id="console-boot"><style>#console-boot{display:contents}#console-boot~#rescue{display:none}' +
+            style + '</style>' + markup + '</div>')
+    result = shell.decode("utf-8").replace('<body>', '<body>' + boot, 1).replace('<script>', '<script type="module">', 1)
+    result = result.replace('const mountControls = null;', start + js.decode("utf-8") + '\n};', 1)
+    if boot not in result or len(result.encode()) > 1024 * 1024 or result.count('<script type="module">') != 1 or start not in result:
+        raise ValueError("Invalid embedded Sentinel controls")
+    return result.encode()
+
+
+def build_release(source: Path, output: Path, console_dir: Path | None = None) -> dict[str, object]:
     source = source.resolve(strict=True)
     paths = release_files(source)
     payload: dict[str, bytes] = {}
@@ -263,6 +302,19 @@ def build_release(source: Path, output: Path) -> dict[str, object]:
                     raise ValueError('Release runtime requires the independent upgrade observer contract')
         payload[relative] = data
         identities[path] = identity
+    # The UI is a pinned, local release input. Qualifying a Sentinel checkout
+    # must never require a running dashboard, network access or a sibling repo.
+    if "src/orbis_sentinel/console_page.py" in payload:
+        if "web/console.html" not in payload:
+            raise ValueError("Missing Sentinel console shell")
+        if console_dir is None:
+            console_dir = source / "console"
+    if console_dir is not None:
+        key = "web/console-app.html"
+        app = embedded_console(payload["web/console.html"], console_dir)
+        if key in payload or len(payload) >= MAX_FILES or total + len(app) > MAX_TOTAL_BYTES:
+            raise ValueError("Invalid console inventory")
+        payload[key] = app
     version = component_version(payload["src/orbis_sentinel/__init__.py"])
     manifest = {
         "format": 1,
@@ -302,15 +354,16 @@ def build_release(source: Path, output: Path) -> dict[str, object]:
         os.link(staged, artifact)
         with checksum.open("x") as stream:
             stream.write(f"{digest}  {artifact.name}\n")
-    return {"component": "orbis-sentinel", "version": version, "artifact": str(artifact), "sha256": digest, "files": len(paths)}
+    return {"component": "orbis-sentinel", "version": version, "artifact": str(artifact), "sha256": digest, "files": len(manifest["files"])}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--console-dir", type=Path, help="Embed the production Orbis recovery bundle")
     arguments = parser.parse_args()
-    print(json.dumps(build_release(arguments.source, arguments.output), sort_keys=True))
+    print(json.dumps(build_release(arguments.source, arguments.output, arguments.console_dir), sort_keys=True))
     return 0
 
 

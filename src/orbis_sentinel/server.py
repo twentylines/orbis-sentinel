@@ -16,6 +16,7 @@ import threading
 import time
 
 from .contracts import API_PREFIX
+from .console_page import console_document
 from .capture_page import PageAsset, page_asset, capability as page_capability, CSP
 
 _ROUTES = frozenset(API_PREFIX + "/" + name for name in ("health", "status", "telemetry", "system-readings", "progress", "handoff-status"))
@@ -208,6 +209,11 @@ class SentinelServer:
             path = parts[1].decode("ascii")
         except UnicodeDecodeError:
             return error("400 Bad Request")
+        if path == API_PREFIX + "/console":
+            try:
+                return "200 OK", console_document()
+            except (OSError, ValueError):
+                return error("503 Service Unavailable")
         capture = _CAPTURE_ROUTE.fullmatch(path) if self.capture_provider is not None else None
         if self.capture_provider is not None:
             try:

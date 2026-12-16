@@ -101,6 +101,17 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"405", self.request(("POST " + route + " HTTP/1.1\r\n\r\n").encode()))
         self.assertEqual(calls, [point])
 
+    def test_console_without_dashboard_or_capture_provider(self):
+        self.start()
+        result = self.request(b"GET /sentinel/api/v1/console HTTP/1.1\r\nHost: local\r\n\r\n")
+        self.assertIn(b"200 OK", result)
+        document = json.loads(result.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(document["version"], 1)
+        self.assertIn("Confirm recovery", document["html"])
+        self.assertIn("Reset paused", document["html"])
+        self.assertIn(b"405", self.request(b"POST /sentinel/api/v1/console HTTP/1.1\r\n\r\n"))
+        self.assertIn(b"404", self.request(b"GET /sentinel/api/v1/console?file=../ HTTP/1.1\r\n\r\n"))
+
     def test_capture_page_and_fixed_assets_need_no_orbis_or_progress_call(self):
         provider = mock.Mock(side_effect=AssertionError('page must not wait for an observation'))
         self.start(capture_provider=provider)
