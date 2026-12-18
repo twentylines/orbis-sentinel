@@ -69,10 +69,7 @@ main { overflow-wrap: anywhere; padding-block: clamp(1rem, 6vh, 4rem) 3rem; }
 .panel { max-width: 36rem; margin-inline: auto; border: 1px solid var(--divider); border-radius: 1.25rem; background: var(--surface); box-shadow: 0 1.5rem 5rem #05132118; }
 .panel.authenticated { max-width: none; }
 .panel-header { padding: 1.75rem; border-bottom: 1px solid var(--divider); display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
-.galaxy { flex: none; color: var(--accent); overflow: visible; }
-.galaxy use { stroke-dasharray: 1; animation: form-arm 800ms ease-out both; }
-.galaxy use:nth-child(2) { animation-delay: 60ms; }
-.galaxy use:nth-child(3) { animation-delay: 120ms; }
+.sentinel-logo { flex: none; color: var(--accent); overflow: visible; }
 .heading { flex: 1 1 12rem; min-width: 0; }
 h1 { width: fit-content; max-width: 100%; margin: 0; font-size: 1.8rem; line-height: 1.2; letter-spacing: -0.025em; }
 .heading p { margin: 0.45rem 0 0; color: var(--muted); }
@@ -124,18 +121,17 @@ dd { margin: 0; text-align: right; overflow-wrap: anywhere; min-width: 0; }
 #ssh-fallback { margin: 1.25rem 0 0; overflow-wrap: anywhere; }
 :is(#setup-title, .recovery-setup summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 #retry-options { max-width: 100%; }
-@keyframes form-arm { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 @media (max-width: 28rem) {
   .panel-header, .panel-content { padding: 20px; }
   .panel-header { gap: 0.85rem; }
-  .galaxy { width: 2.75rem; height: 2.75rem; }
+  .sentinel-logo { width: 2.75rem; height: 2.75rem; }
   .heading { flex-basis: 8rem; }
   h1 { font-size: 1.55rem; }
   #sign-out { width: 100%; }
   dl > div { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
-@media (forced-colors: active) { .panel, input, button { border-color: CanvasText; } .galaxy { color: CanvasText; } }
+@media (forced-colors: active) { .panel, input, button { border-color: CanvasText; } .sentinel-logo { color: CanvasText; } }
 
 .panel.authenticated { max-width: 59rem; }
 .panel.authenticated .components { gap: 1.5rem 3rem; }

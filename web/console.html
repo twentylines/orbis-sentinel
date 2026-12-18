@@ -11,6 +11,7 @@
   body { margin:0 }
   #rescue { width:min(100% - 2rem, 62rem); margin:auto; padding-block:1.5rem }
   #rescue header, #rescue nav { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.8rem }
+  #rescue header strong { display:flex; align-items:center; gap:.65rem }
   #rescue section { margin:clamp(2rem,12vh,9rem) auto 1rem; max-width:34rem; border-radius:1.6rem; background:#1f1f21; padding:clamp(1.3rem,5vw,2.5rem) }
   #rescue h1 { font-size:clamp(1.6rem,4vw,2rem); line-height:1.2; margin:0; letter-spacing:-.03em }
   #rescue p { color:#bcbcc2; margin:.8rem 0 1.6rem }
@@ -26,7 +27,13 @@
 </head>
 <body>
 <div id="rescue">
-  <header><strong>Orbis Sentinel</strong><a href="/">Return to Orbis</a></header>
+  <header><strong><svg class="sentinel-logo" width="34" height="34" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+      <g stroke="currentColor" stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M35 8a19 19 0 0 0-28 9L3 24c5 8 12 12 21 12a12 12 0 0 0 12-12" />
+        <path d="M13 40a19 19 0 0 0 28-9l4-7c-5-8-12-12-21-12a12 12 0 0 0-12 12" />
+      </g>
+      <circle cx="24" cy="24" r="5" fill="currentColor" />
+    </svg>Orbis Sentinel</strong><a href="/">Return to Orbis</a></header>
   <section>
     <h1 id="heading">Recovery</h1>
     <p id="summary" role="status">Connecting to Orbis…</p>
