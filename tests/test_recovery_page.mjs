@@ -9,6 +9,7 @@ const updateJob = (changes = {}) => ({ id: '12345678-1234-4123-8123-123456789abc
 const progressEnvelope = (job = updateJob()) => ({ schema: 'orbis-sentinel.progress.v1', available: true, progress: { version: 1, job }, ageMs: 0, sourceState: 'ready' });
 
 test('update view uses reported phases and byte progress without inventing a phase percentage', () => {
+  assert.equal(progressView(progressEnvelope(updateJob({targetTag: 'v0.9.14-rc.2'}))).record.target, '0.9.14 GC.2');
   const restarting = progressView(progressEnvelope());
   assert.equal(restarting.phase, 'Restarting Orbis');
   assert.equal(restarting.ongoing, true);

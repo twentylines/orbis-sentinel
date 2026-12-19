@@ -22,6 +22,10 @@ export function passkeyResponse(credential) {
   };
 }
 
+function releaseLabel(tag) {
+  return tag.slice(1).replace(/-rc\.(\d+)$/, (_, n) => n === '1' ? ' GC' : ' GC.' + n).replace(/-beta\.(\d+)$/, ' beta $1');
+}
+
 const bytesText = (bytes) => {
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
   const unit = Math.min(Math.floor(Math.log2(Math.max(1, bytes)) / 10), units.length - 1);
@@ -64,7 +68,7 @@ export function progressView(value) {
     : job.state === 'queued' ? 0 : job.phase === 'verifying' ? 3
     : ['starting', 'restarting'].includes(job.phase) ? 2
     : ['installing', 'updating-host', 'updating-sentinel'].includes(job.phase) ? 1 : 0;
-  return { phase, step, preparing: job.state === 'queued' || job.phase === 'preparing', detail, ongoing, attention: ['failed', 'interrupted'].includes(job.state), percent, record: { target: job.targetTag.slice(1), id: job.id } };
+  return { phase, step, preparing: job.state === 'queued' || job.phase === 'preparing', detail, ongoing, attention: ['failed', 'interrupted'].includes(job.state), percent, record: { target: releaseLabel(job.targetTag), id: job.id } };
 }
 
 const handoffSchema = 'orbis-sentinel.handoff-status.v1';

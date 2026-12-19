@@ -73,7 +73,7 @@ jobs:
           TMPDIR: ${{ github.workspace }}/.t
         run: |
           python -m unittest discover -s tests -v
-          node --test tests/test_capture_page.mjs tests/test_attest_package.mjs tests/test_recovery_page.mjs
+          node --test tests/test_console_page.mjs tests/test_capture_page.mjs tests/test_attest_package.mjs tests/test_recovery_page.mjs
       - name: Build and qualify package
         id: package
         env:

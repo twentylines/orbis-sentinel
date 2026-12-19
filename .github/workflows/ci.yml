@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: '22.23.4'
       - name: Test capture page
-        run: node --test tests/test_capture_page.mjs tests/test_recovery_page.mjs
+        run: node --test tests/test_console_page.mjs tests/test_capture_page.mjs tests/test_recovery_page.mjs
   tests:
     if: >-
       github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && github.repository == 'twentylines/orbis-sentinel' && github.ref == 'refs/heads/main')
