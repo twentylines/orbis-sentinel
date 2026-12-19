@@ -32,7 +32,7 @@ test('offline HTTP shows working server recovery steps and never invents an HTTP
   assert.match(e.summary.textContent, /0.9.14 GC\.2/);
   assert.equal(e.terminal.open, true);
   assert.equal(e.controls.hidden, true);
-  assert.equal(e.proof.hidden, true);
+  assert.equal(e.proof, undefined);
   assert.doesNotMatch(page, /Open secure recovery/);
   assert.match(page, /orbis shutdown/);
 });
@@ -43,7 +43,8 @@ test('maintenance allows a reachable protected console only after explicit navig
   e.controls.onclick({preventDefault(){}});
   assert.equal(mounted(),1);
 });
-test('HTTPS offers signed proof and a healthy completed job goes directly to controls', async () => {
-  assert.equal((await render({protocol:'https:'})).elements.proof.hidden,false);
+test('HTTPS provides direct terminal instructions and a healthy completed job goes directly to controls', async () => {
+  assert.equal((await render({protocol:'https:'})).elements.terminal.open,true);
+  assert.doesNotMatch(page, /recovery key|type=.file.|sentinel-recovery/);
   assert.equal((await render({online:true, unlock:200, state:'complete'})).mounted(),1);
 });
